@@ -72,8 +72,8 @@ All three firmware blobs inside the JG926A PoE+ subsystem now have reproducible 
 
 - **`untested/poe-ldrom-m0516/`** — `2,160 / 4,096 B` `M0516LDE` `LDROM` UART1 IAP bootloader (`CONFIG1`-preserving, `HIRC` dead-crystal fallback, `7/7` ASan/UBSan + `8/8` Unicorn differential PASS vs real `LDROM v17.1`).
   > **Warning:** Do **not** overwrite live `LDROM` (`0x00100000..0x00100FFF`) without an external SWD programmer (`Nu-Link`) for recovery.
-- **`bcm59121-firmware/`** — `8,464 / 15,872 B` Broadcom `BCM59121 B0` RAM firmware (`-46.7%` smaller, `CRC-16/BUYPASS = 0x006f`, `8/8` ASan/UBSan + **`14/14` head-to-head Unicorn differential & perf benchmark PASS** vs stock `0x402c`: `29/29` ADC/trim regs byte-exact, survives stuck OTP busy where stock hangs!).
-  > **Live Status:** **LIVE-VERIFIED on 3× `BCM59121 B0` (`0x20`/`0x22`/`0x24`) on `192.168.1.20`** (`M0516` `BCM_FW=clean` `CRC=0xc5f9`, `BCM` `CRC=0x006f`, `i2c_err=0`, `bcm_reload=1`, `DIAG PASS (0 failures)`, `ok=24/24`, `lan1` disable/enable OK, zero `realtek-poe` warnings). Active PD load (`> 0 W`) remains to be validated.
+- **`bcm59121-firmware/`** — `8,572 / 15,872 B` Broadcom `BCM59121 B0` RAM firmware (`-46.0%` smaller, `CRC-16/BUYPASS = 0x1d78`, `8/8` ASan/UBSan + **`14/14` head-to-head Unicorn differential & perf benchmark PASS** vs stock `0x402c`: `29/29` ADC/trim regs byte-exact, survives stuck OTP busy where stock hangs!).
+  > **Live Status:** **LIVE-VERIFIED on 3× `BCM59121 B0` (`0x20`/`0x22`/`0x24`) on `192.168.1.20`** (`M0516` `BCM_FW=clean` `CRC=0xab58`, `BCM` `CRC=0x1d78`, `i2c_err=0`, `bcm_reload=1`, `DIAG PASS (0 failures)`, `ok=24/24`, live temps `204–205 / 199–200 / 193–194 °C` [`1 °C` spread], 3-chip `lan24`/`lan16`/`lan1` disable/enable + `poe reload` OK, zero `realtek-poe` warnings). Active PD load (`> 0 W`) remains to be validated.
 - **`poe-firmware-m0516/`** — supports `BCM_FW=oem` (default, live-proven on `192.168.1.20` with `CRC=0xfe16`) or `BCM_FW=clean` with dynamic chunk-255 `CRC-16/BUYPASS` calculation:
 
 ```sh
@@ -83,11 +83,11 @@ make -C poe-firmware-m0516 BCM_FW=clean clean all test poe-tool
 ```
 
 
-### Round-2 Head-to-Head `BCM59121 B0` Benchmark (Stock `0x402c` vs Clean C23 `0x006f`)
+### Round-2 Head-to-Head `BCM59121 B0` Benchmark (Stock `0x402c` vs Clean C23 `0x1d78`)
 
 | Metric | Stock B0 | Clean C23 | Delta |
 |---|---:|---:|---:|
-| Code size (bytes) | `15,872` | **`8,464`** | **`-7,408` (`-46.7%`)** |
+| Code size (bytes) | `15,872` | **`8,572`** | **`-7,300` (`-46.0%`)** |
 | `IRQ0` `0x26` write (instr) | `3,347` | **`2,395`** | **`-952` (`-28.4%` faster)** |
 | `IRQ0` `0x69` read (instr) | `7,548` | **`5,600`** | **`-1,948` (`-25.8%` faster)** |
 | `IRQ2` 8-ch ADC (instr) | `1,527` | **`1,189`** | **`-338` (`-22.1%` faster)** |
@@ -102,7 +102,7 @@ make -C poe-firmware-m0516 BCM_FW=clean clean all test poe-tool
 |---|---|
 | [`untested/poe-ldrom-m0516/`](untested/poe-ldrom-m0516/) | Clean-room C23 `4 KiB` `M0516LDE` `LDROM` UART1 IAP bootloader (`2,160 / 4,096 B`, `7/7` host tests, `8/8` Unicorn differential PASS — **offline only; SWD `Nu-Link` required before touching live LDROM**) |
 | [`poe-firmware-m0516/`](poe-firmware-m0516/) | Clean-room C23 MCU firmware (`BCM_FW=oem\|clean` + dynamic chunk-255 `CRC-16/BUYPASS`), Track A diagnostic overlay, `poe_tool.c`, extractor, packer, ASan/UBSan tests, and Unicorn HIL simulators |
-| [`bcm59121-firmware/`](bcm59121-firmware/) | Clean-room C23 Broadcom `BCM59121 B0` RAM firmware (`8,464 / 15,872 B`, `CRC=0x006f`, `8/8` host tests, `14/14` head-to-head Unicorn benchmark PASS — **live-verified on 3× `BCM59121 B0` (`0x20`/`0x22`/`0x24`), idle `0 W` + port control + 100-frame burst**) |
+| [`bcm59121-firmware/`](bcm59121-firmware/) | Clean-room C23 Broadcom `BCM59121 B0` RAM firmware (`8,572 / 15,872 B`, `CRC=0x1d78`, `8/8` host tests, `14/14` head-to-head Unicorn benchmark PASS — **live-verified on 3× `BCM59121 B0` (`0x20`/`0x22`/`0x24`), idle `0 W` + port control + 100-frame burst**) |
 | [`luci-app-poe/`](luci-app-poe/) | Native OpenWrt `25.12.7` LuCI PoE integration + `/usr/libexec/poe-verify.sh` boot verifier |
 | [`docs/TRACK_A_TO_TRACK_B_GUIDE.md`](docs/TRACK_A_TO_TRACK_B_GUIDE.md) | Complete walkthrough: Track A first → backup → Track B → LuCI → rollback |
 | [`docs/findings/`](docs/findings/) | All 13 REA reports (`M0516`, `LDROM v17.1`, `BCM59121 B0` `112/112` functions, gap analysis, Rounds 2–7 & live reports) |

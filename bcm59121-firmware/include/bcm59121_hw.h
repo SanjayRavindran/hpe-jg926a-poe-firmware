@@ -80,6 +80,7 @@ constexpr uint32_t OTP_BASE         = 0x4000A000u;
 #define OTP_DATA          BCM_REG32(OTP_BASE + 0x0Cu)
 #define OTP_WR0           BCM_REG32(OTP_BASE + 0x10u)
 #define OTP_TRIM_OUT      BCM_REG32(OTP_BASE + 0x14u)
+#define OTP_CAL_STATUS    BCM_REG32(OTP_BASE + 0x1Cu)
 
 /* Block B: Reset / Watchdog Controller (0x4000B000) */
 constexpr uint32_t WDT_BASE         = 0x4000B000u;

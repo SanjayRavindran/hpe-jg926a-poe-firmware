@@ -175,11 +175,12 @@ static void otp_load_trim(void)
     /* Bounded wait for OTP idle so offline simulation never hangs */
     for (uint32_t guard = 0u; guard < 10000u && (OTP_STATUS & 1u) != 0u; ++guard) {
     }
+    /* Match stock 0x48a0..0x48aa order: OTP_INDEX first, then OTP_CMD=2, then poll, then read */
     for (uint32_t i = 0u; i < 31u; ++i) {
-        OTP_CMD = 2u;
+        OTP_INDEX = i;
+        OTP_CMD   = 2u;
         for (uint32_t guard = 0u; guard < 10000u && (OTP_STATUS & 1u) != 0u; ++guard) {
         }
-        OTP_INDEX = i;
         const uint32_t d = OTP_DATA;
         if (i == 0u) {
             OTP_WR0 = d;
@@ -193,11 +194,12 @@ static void otp_load_trim(void)
     }
     SYS_ANALOG_CFG = 0x45800000u;
 
-    /* Per-port OTP trim bytes & adjustment table matching 0x48e4 */
+    /* Per-port OTP trim bytes & adjustment table matching 0x48e4 (ports 4..7 use word 22 = g_otp_mirror[20]) */
     static constexpr uint16_t k_trim_adj[4] = { 0x0000u, 0xFCECu, 0x0521u, 0xFDCEu };
+    const uint32_t otp_word_hi = g_otp_mirror[20];
     uint32_t w30 = g_otp_word30;
     for (uint32_t p = 0u; p < BCM_PORTS; ++p) {
-        uint32_t w = (p < 4u) ? g_otp_word1 : 0u;
+        uint32_t w = (p < 4u) ? g_otp_word1 : otp_word_hi;
         uint32_t f = (w >> (((p & 3u) * 5u) + 12u)) & 0x1Fu;
         int32_t sf = (f > 15u) ? ((int32_t)f - 32) : (int32_t)f;
         int8_t t = (int8_t)(sf * 2 + 0x5C);
@@ -205,6 +207,19 @@ static void otp_load_trim(void)
         g_port_trim_curr[p]  = t;
         g_port_v_trim_adj[p] = k_trim_adj[w30 & 3u];
         w30 >>= 2u;
+    }
+
+    /* Exact BCM59121 B0 rev >= 3 analog bandgap/ADC trim calibration matching 0x4950..0x499c */
+    if ((g_otp_mirror[27] >> 24u) >= 3u) {
+        constexpr uint32_t k_cal_bit = (1u << 30u);
+        OTP_WR0 |= k_cal_bit;
+        uint32_t cal7 = ((OTP_CAL_STATUS << 2u) >> 25u) & 0x7Fu;
+        OTP_WR0 = (OTP_WR0 & ~0x7Fu) | cal7;
+        uint32_t cur = OTP_WR0;
+        uint32_t inc = (cur + 0x200u) & (0x3Fu << 7u);
+        OTP_WR0 = (cur & ~(0x3Fu << 7u)) | inc;
+        OTP_WR0 &= ~k_cal_bit;
+        OTP_WR0 &= ~(3u << 27u);
     }
 
     ADC_TEMP_COMP  = 0u;

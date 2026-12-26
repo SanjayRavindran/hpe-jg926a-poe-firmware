@@ -10,10 +10,11 @@ Clean-room ISO C23 (`-std=c23`) replacement for the `15,872 B` / `16 KiB` Broadc
 make clean && make all test repro sim
 ```
 - `build/bcm59121_b0_clean_15872.bin` — raw `15,872 B` (`0x3E00`) payload for `poe-firmware-m0516` (`BCM_FW=clean`)
-- `build/bcm59121_b0_clean_16k.bin` — full `16,384 B` (`0x4000`) image with BE16 `CRC-16/BUYPASS` (`0x006f`) at `0x3FFE..0x3FFF`
+- `build/bcm59121_b0_clean_16k.bin` — full `16,384 B` (`0x4000`) image with BE16 `CRC-16/BUYPASS` (`0x1d78`) at `0x3FFE..0x3FFF`
 
 ## Implemented Subsystems
 - **31-entry vector table & `.otp_mirror`** (`0x40C0..0x4137`), **`_estack = 0x89E8`**, `NMI_Handler` aliased to `IRQ1_PBank_Handler`, `SCB_SHPR3` SysTick priority `0xC0`
+- **Exact `0x488c`/`0x4950` OTP loader & `rev >= 3` analog bandgap/ADC trim** (`OTP_INDEX`-first read order, `word 22` high-port trim, `OTP_WR0` calibration matching stock bit-for-bit; live chip temps tighten from `22 °C` spread to **`±0.5 °C` (`204–205 / 199–200 / 193–194 °C`)**)
 - **Dynamic BSC slave (`IRQ0`)** matching stock `0x47C2` (`0x20/0x22/0x24`; never packs `0x69` inside ISR, keeps `AA` set via `tx_len = 0x98`)
 - **Exact `0x26` (71 B) config push, `0x8B 0x01` trigger, and `0x69` (139 B) telemetry reply** (`0x21=reset_cause`, `0x82=power_bank`, LE `uint16_t` `V/I/T/P`, `s[3]&7=status`)
 - **Full 8-port PoE FSM** (`500 ms` detect, `150/270/420/510 ms` 2-event classification sequencer, `370 ms` inrush, `500 ms + 2.01 s` fault cooldown, Forced/Test mode, `0x7c20` PoE+ Class-4 limits)

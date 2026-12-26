@@ -76,6 +76,7 @@ class BCM59121Emu:
         self.uc.mem_write(0x0000C000, otp if otp is not None else make_calibrated_otp())
 
         self.mmio: dict[int, int] = {}
+        self.mmio[0x4000A01C] = 0x1A800000
         self.mmio[0x4000F00C] = 0x00 if global_disable else 0x04
         self.mmio[0x4000F010] = (strap_idx * 2) << 8  # 0->0x20, 1->0x22, 2->0x24
         self.mmio[0x4000F01C] = reset_cause
@@ -128,7 +129,13 @@ class BCM59121Emu:
         elif addr == 0x4000A004:
             val = 1 if self.otp_stuck_busy else 0
         elif addr == 0x4000A00C:
-            val = 0
+            idx = self.mmio.get(0x4000A000, 0)
+            if idx == 0:
+                val = 0x00123456
+            elif idx == 29:
+                val = 0x03000000  # rev=3 triggers bandgap/ADC trim calibration
+            else:
+                val = 0
         else:
             val = self.mmio.get(addr, 0)
         uc.mem_write(addr, (val & ((1 << (size * 8)) - 1)).to_bytes(size, "little"))
@@ -268,9 +275,13 @@ def main() -> int:
             assert eo.mmio.get(base + p * 4) == ec.mmio.get(base + p * 4), f"boot reg 0x{base+p*4:x}"
     assert eo.mmio.get(0x40006000) == ec.mmio.get(0x40006000) == 0x228
     assert eo.mmio.get(0x4000F014) == ec.mmio.get(0x4000F014) == 0x45800000
+    assert eo.mmio.get(0x4000A010) == ec.mmio.get(0x4000A010), (
+        f"OTP_WR0 rev>=3 trim mismatch: OEM=0x{eo.mmio.get(0x4000A010,0):08x} "
+        f"Clean=0x{ec.mmio.get(0x4000A010,0):08x}"
+    )
     assert (eo.mmio.get(0xE000E100) & 0x7FF) == (ec.mmio.get(0xE000E100) & 0x7FF) == 0x7FF
     assert (ec.mmio.get(0xE000E100) & 0x800) == 0x800  # Clean also explicitly enables WDT IRQ11
-    print("  S3  Full boot register parity        : PASS (FET/ILIM/DISC/PBANK/SYS/NVIC + IRQ11)")
+    print(f"  S3  Full boot register parity        : PASS (FET/ILIM/DISC/PBANK/OTP_WR0=0x{ec.mmio.get(0x4000A010,0):08x}/NVIC)")
 
     # S4: Live 0x26 + IRQ2 + 0x8B + 0x69 parity (OEM vs Clean)
     cfg26 = mk_live_cfg26()
