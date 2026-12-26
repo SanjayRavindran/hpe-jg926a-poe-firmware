@@ -58,7 +58,7 @@ Offline-hardened bare-metal **C23 (`-std=c23`)** firmware (**live on `192.168.1.
 - **Full OpenWrt `realtek-poe` Broadcom-dialect + OEM parity**: `0x00`, `0x02`, `0x03`, `0x05..0x0E` (incl. `0x0A`/`0x0E`), `0x10`/`0x13` (`0x7F` ALL-port), 4-port packed `0x11`, `0x15`, `0x1A`, `0x1C`, `0x28`, `0.2 W` `0x16`, `0x17`, `0x18`, `0x1B`, `0x20..0x2B` (incl. `0x29`, live `uvlo`/`ovlo`/`limit_mode` in `0x2B`), `0x30`, `0x40..0x55`, `0x60..0x63`, `0xE0`. Priority shedding latches hardware `shed_masks[]`, revokes grant bit `0`, and sets turn-off bit `1` (`0=Low` shed first → `3=Critical` kept last; cleared on `0x00`/`0x03`/`0x05`/`0x06`/`0x18` to prevent relay chatter).
 - **Clean-room blob extraction** (`blobs/*.bin` is gitignored) & **`BCM_FW` build switch**:
   - `BCM_FW ?= oem` embeds the extracted vendor blob (`blobs/bcm59121_b0_payload_15872.bin`); `BCM_FW=clean` embeds `../bcm59121-firmware/build/bcm59121_b0_clean_15872.bin` (zero proprietary bytes).
-  - `bcm59121_build_fw_chunk()` computes chunk-255 `CRC-16/BUYPASS` dynamically over `payload[0..15871]` + 510 zero pad bytes (`0x402c` for OEM blob, `0x1d78` for clean-room blob).
+  - `bcm59121_build_fw_chunk()` computes chunk-255 `CRC-16/BUYPASS` dynamically over `payload[0..15871]` + 510 zero pad bytes (`0x402c` for OEM blob, `0x75d6` for clean-room blob).
   ```sh
   python3 tools/extract_bcm59121_blob.py ../backups/poe_firmware/jg926a_poe_m0516lde1_1.4.0_b3_raw_40k.bin
   make BCM_FW=clean all test   # zero-proprietary-byte build (offline/simulation only)
@@ -88,7 +88,7 @@ Deployed to `192.168.1.20` (all 6 files persisted via `/etc/sysupgrade.conf` and
 Remember: after changing `menu.d`, clear `/tmp/luci-indexcache*`, reload `rpcd`, and open a **new browser tab** (or log out/in) to bypass LuCI's `sessionStorage` menu cache.
 
 ## 6. Clean-Room `LDROM` & `BCM59121 B0` Replacements
-Live `192.168.1.20` is now running **both** clean-room `M0516LDE` (`BCM_FW=clean` v2, `CRC=0xab58`) **and** clean-room `BCM59121 B0` (`CRC=0x1d78`, idle `0 W` + 3-chip port toggle + `poe reload` + 100-frame burst verified); **`LDROM` remains untouched/untested**.
+Live `192.168.1.20` is now running **both** clean-room `M0516LDE` (`BCM_FW=clean` Round 3, `CRC=0x01c8`) **and** clean-room `BCM59121 B0` (`CRC=0x75d6`, idle `0 W` + real analog `P01`/`lan23` detection + 3-chip port toggle + `poe reload` + 100-frame burst verified); **`LDROM` remains untouched/untested**.
 
 ### A. Clean-Room `M0516LDE` `LDROM` (`untested/poe-ldrom-m0516/`)
 - **Safety**: **Untested on live silicon** — kept under `untested/`. Do **not** overwrite live `LDROM` (`0x00100000..0x00100FFF`) without an external SWD programmer (`Nu-Link`) for recovery.
