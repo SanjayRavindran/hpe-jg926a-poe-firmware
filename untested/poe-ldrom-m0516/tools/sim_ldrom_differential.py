@@ -41,10 +41,11 @@ from unicorn.arm_const import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-OEM_LDROM = ROOT.parent / "backups" / "poe_firmware" / "jg926a_poe_m0516lde1_ldrom_4k.bin"
+REPO_ROOT = ROOT.parent.parent if (ROOT.parent.name == "untested") else ROOT.parent
+OEM_LDROM = REPO_ROOT / "backups" / "poe_firmware" / "jg926a_poe_m0516lde1_ldrom_4k.bin"
 CLEAN_LDROM = ROOT / "build" / "m0516lde1_ldrom_4k.bin"
-TRACK_B_RAW = ROOT.parent / "poe-firmware-m0516" / "build" / "m0516lde1_poe_raw_40k.bin"
-POE_TOOL_HOST = ROOT.parent / "poe-firmware-m0516" / "build" / "poe_tool_host"
+TRACK_B_RAW = REPO_ROOT / "poe-firmware-m0516" / "build" / "m0516lde1_poe_raw_40k.bin"
+POE_TOOL_HOST = REPO_ROOT / "poe-firmware-m0516" / "build" / "poe_tool_host"
 
 EXP_AF = bytes.fromhex("af00e12101e12111010001c7")
 EXP_09 = bytes.fromhex("090000000000000000000009")

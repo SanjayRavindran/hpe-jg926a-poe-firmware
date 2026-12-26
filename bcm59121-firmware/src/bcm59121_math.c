@@ -23,6 +23,25 @@ uint16_t bcm_crc16_buypass(const uint8_t *data, size_t len)
     return crc;
 }
 
+uint8_t bcm_is_high_power_mode(const bcm_state_t *st, uint8_t port)
+{
+    if (st == nullptr || port >= BCM_PORTS) {
+        return 0u;
+    }
+    const uint8_t s0 = st->status[port].s[0];
+    const uint8_t s1 = st->status[port].s[1];
+    /* Exact match to stock BCM59121 B0 caseD_5e (0x7c20) */
+    if ((s1 & 0x08u) != 0u) {
+        return (uint8_t)((s1 >> 7u) & 1u);
+    }
+    const bcm_port_cfg_t *c = &st->cfg[port];
+    if ((c->pair_mode == 0u) ||
+        ((c->class_en != 0u) && (((s0 >> 3u) & 7u) != 4u))) {
+        return 0u;
+    }
+    return 1u;
+}
+
 uint16_t bcm_calc_port_limit_dw(const bcm_state_t *st, uint8_t port)
 {
     if (st == nullptr || port >= BCM_PORTS) {
@@ -36,15 +55,15 @@ uint16_t bcm_calc_port_limit_dw(const bcm_state_t *st, uint8_t port)
     if (ltype == 2u) {
         return (uint16_t)((uint16_t)c->limit_02w << 1u);
     }
-    /* limit_type == 0: fixed 16.2 W + margin (unless 4-pair mode) */
+    /* limit_type == 0: fixed 16.2 W + margin unless high-power mode (0x7c20) */
     if (ltype == 0u) {
-        if (c->four_pair_en == 0u) {
+        if (bcm_is_high_power_mode(st, port) == 0u) {
             return (uint16_t)(162u + st->margin_dw);
         }
         return (uint16_t)(k_mode_limits[gmode] + st->margin_dw);
     }
     /* limit_type == 1: class-based limit (0x7DB8) or global mode table (0x7DC0) */
-    if (c->four_pair_en != 0u) {
+    if (bcm_is_high_power_mode(st, port) != 0u) {
         return (uint16_t)(k_mode_limits[gmode] + st->margin_dw);
     }
     const uint8_t cls = (uint8_t)((st->status[port].s[0] >> 3u) & 7u);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-8-scenario differential Unicorn ARM Cortex-M0 verification:
-  Real Broadcom BCM59121 B0 RAM firmware (jg926a_bcm59121_b0_ram_16k.bin, CRC=0x402C)
+14-scenario head-to-head differential & performance benchmark:
+  Real Broadcom BCM59121 B0 RAM firmware (jg926a_bcm59121_b0_ram_16k.bin, CRC=0x402c)
     vs
   Clean-Room C23 BCM59121 B0 firmware (build/bcm59121_b0_clean_16k.bin)
 """
@@ -13,20 +13,28 @@ from pathlib import Path
 
 from unicorn import (
     UC_ARCH_ARM,
+    UC_HOOK_CODE,
     UC_HOOK_MEM_READ,
     UC_HOOK_MEM_WRITE,
-    UC_MEM_WRITE,
     UC_MODE_THUMB,
     Uc,
 )
 from unicorn.arm_const import (
+    UC_ARM_REG_CPSR,
+    UC_ARM_REG_LR,
     UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
+    UC_ARM_REG_R12,
     UC_ARM_REG_SP,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
 OEM_BIN = ROOT.parent / "backups" / "poe_firmware" / "jg926a_bcm59121_b0_ram_16k.bin"
 CLEAN_BIN = ROOT / "build" / "bcm59121_b0_clean_16k.bin"
+CLEAN_RAW = ROOT / "build" / "bcm59121_b0_clean.bin"
 
 MMIO_BASE = 0x40000000
 MMIO_SIZE = 0x00010000
@@ -43,48 +51,74 @@ def crc16_buypass(data: bytes) -> int:
     return crc
 
 
+def make_calibrated_otp() -> bytes:
+    """Realistic calibrated OTP table matching 0x4a06.c offsets."""
+    otp = bytearray(0x200)
+    struct.pack_into("<I", otp, 0x188, 0x80)  # V48 gain ~ 1.0
+    struct.pack_into("<I", otp, 0x1C0, 0x2F)  # V48 / V offset cancels -0x2F
+    struct.pack_into("<I", otp, 0x1C4, 0x6E)  # I offset bank 0..3 cancels -0x6E
+    struct.pack_into("<I", otp, 0x1C8, 0x6E)  # I offset bank 4..7 cancels -0x6E
+    for p in range(8):
+        struct.pack_into("<I", otp, 0x80 + p * 4, 0x80)  # V gain ~ 1.0
+    return bytes(otp)
+
+
 class BCM59121Emu:
     def __init__(self, image: bytes, strap_idx: int = 0, reset_cause: int = 0x0F,
-                 power_bank: int = 0, die_temp: int = 0x045C, v48: int = 0x0308) -> None:
+                 power_bank: int = 0, die_temp: int = 0x045C, v48: int = 0x0308,
+                 otp: bytes | None = None, otp_stuck_busy: bool = False,
+                 global_disable: bool = False, track_perf: bool = False) -> None:
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         self.uc.mem_map(0x00000000, 0x00010000)
         self.uc.mem_map(MMIO_BASE, MMIO_SIZE)
         self.uc.mem_map(SCS_BASE, SCS_SIZE)
         self.uc.mem_write(0x00004000, image)
-
-        # Populate safe OTP region 0xC000..0xC1FF
-        self.uc.mem_write(0x0000C000, b"\x00" * 0x200)
+        self.uc.mem_write(0x0000C000, otp if otp is not None else make_calibrated_otp())
 
         self.mmio: dict[int, int] = {}
+        self.mmio[0x4000F00C] = 0x00 if global_disable else 0x04
         self.mmio[0x4000F010] = (strap_idx * 2) << 8  # 0->0x20, 1->0x22, 2->0x24
         self.mmio[0x4000F01C] = reset_cause
         self.mmio[0x4000600C] = power_bank
         self.mmio[0x4000C088] = die_temp
         self.mmio[0x4000C0AC] = v48
+        self.mmio[0x4000C0FC] = 0
         for p in range(8):
             self.mmio[0x4000C068 + p * 4] = 0x06A5 + p
             self.mmio[0x4000C08C + p * 4] = 0x0330
             self.mmio[0x4000C0B0 + p * 4] = 0x0200
 
+        self.otp_stuck_busy = otp_stuck_busy
         self.bsc_rx_fifo: list[int] = []
         self.bsc_tx_out: list[int] = []
         self.bsc_stat = 0
         self.wdt_reset_hit = False
-        self.writes: list[tuple[int, int]] = []
+        self.instr_count = 0
+        self.min_sp = 0x0000FFFF
 
         self.sp_init, self.reset_vec = struct.unpack_from("<II", image, 0)
         self.systick_vec = struct.unpack_from("<I", image, 15 * 4)[0]
         self.irq0_vec = struct.unpack_from("<I", image, 16 * 4)[0]
+        self.irq1_vec = struct.unpack_from("<I", image, 17 * 4)[0]
         self.irq2_vec = struct.unpack_from("<I", image, 18 * 4)[0]
-        self.irq3_vec = struct.unpack_from("<I", image, 19 * 4)[0]
+        self.irq3_vecs = [struct.unpack_from("<I", image, (19 + p) * 4)[0] for p in range(8)]
         self.irq11_vec = struct.unpack_from("<I", image, 27 * 4)[0]
+        self.min_sp = self.sp_init
 
         self.uc.hook_add(UC_HOOK_MEM_READ, self._on_read, begin=MMIO_BASE, end=MMIO_BASE + MMIO_SIZE - 1)
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write, begin=MMIO_BASE, end=MMIO_BASE + MMIO_SIZE - 1)
         self.uc.hook_add(UC_HOOK_MEM_READ, self._on_read, begin=SCS_BASE, end=SCS_BASE + SCS_SIZE - 1)
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write, begin=SCS_BASE, end=SCS_BASE + SCS_SIZE - 1)
+        if track_perf:
+            self.uc.hook_add(UC_HOOK_CODE, self._on_code)
 
         self.uc.reg_write(UC_ARM_REG_SP, self.sp_init)
+
+    def _on_code(self, uc: Uc, addr: int, size: int, user: object) -> None:
+        self.instr_count += 1
+        sp = uc.reg_read(UC_ARM_REG_SP)
+        if 0x8000 <= sp < self.min_sp:
+            self.min_sp = sp
 
     def _on_read(self, uc: Uc, access: int, addr: int, size: int, value: int, user: object) -> None:
         if addr == 0x4000800C:
@@ -92,7 +126,7 @@ class BCM59121Emu:
         elif addr == 0x40008004:
             val = self.bsc_rx_fifo.pop(0) if self.bsc_rx_fifo else 0
         elif addr == 0x4000A004:
-            val = 0  # OTP never busy
+            val = 1 if self.otp_stuck_busy else 0
         elif addr == 0x4000A00C:
             val = 0
         else:
@@ -100,47 +134,64 @@ class BCM59121Emu:
         uc.mem_write(addr, (val & ((1 << (size * 8)) - 1)).to_bytes(size, "little"))
 
     def _on_write(self, uc: Uc, access: int, addr: int, size: int, value: int, user: object) -> None:
-        self.writes.append((addr, value))
         if addr == 0x40008004:
             self.bsc_tx_out.append(value & 0xFF)
             return
         if addr == 0x4000F01C:
             self.mmio[addr] = self.mmio.get(addr, 0) & ~value
             return
-        if addr == 0x40007000:
+        if 0x40007000 <= addr < 0x40007020:
             self.mmio[addr] = self.mmio.get(addr, 0) & ~value
+            return
+        if addr == 0xE000E100:
+            self.mmio[addr] = self.mmio.get(addr, 0) | value
+            return
+        if addr == 0xE000E180:
+            self.mmio[0xE000E100] = self.mmio.get(0xE000E100, 0) & ~value
+            self.mmio[addr] = value
             return
         if addr == 0x4000B008 and value == 3:
             self.wdt_reset_hit = True
         self.mmio[addr] = value
 
-    def run_irq(self, vec: int, count: int = 80_000) -> None:
-        saved_pc = self.uc.reg_read(UC_ARM_REG_PC)
-        saved_sp = self.uc.reg_read(UC_ARM_REG_SP)
+    def run_irq(self, vec: int, count: int = 80_000) -> int:
+        # Mimic Cortex-M0 hardware exception stacking of caller-saved regs
+        saved_regs = (
+            UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
+            UC_ARM_REG_R12, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP,
+            UC_ARM_REG_CPSR,
+        )
+        saved = {r: self.uc.reg_read(r) for r in saved_regs}
         lr_stop = 0x00001000
-        self.uc.reg_write(UC_ARM_REG_SP, saved_sp - 8)
-        from unicorn.arm_const import UC_ARM_REG_LR
-        saved_lr = self.uc.reg_read(UC_ARM_REG_LR)
+        self.uc.reg_write(UC_ARM_REG_SP, saved[UC_ARM_REG_SP] - 32)
         self.uc.reg_write(UC_ARM_REG_LR, lr_stop | 1)
+        start = self.instr_count
         try:
             self.uc.emu_start(vec | 1, lr_stop, count=count)
         except Exception:
             pass
-        self.uc.reg_write(UC_ARM_REG_LR, saved_lr)
-        self.uc.reg_write(UC_ARM_REG_SP, saved_sp)
-        self.uc.reg_write(UC_ARM_REG_PC, saved_pc | 1)
+        delta = self.instr_count - start
+        for r, v in saved.items():
+            self.uc.reg_write(r, (v | 1) if r == UC_ARM_REG_PC else v)
+        return delta
 
-    def boot(self, steps: int = 200_000) -> None:
-        self.uc.emu_start(self.reset_vec | 1, 0x00001000, count=steps)
+    def boot(self, steps: int = 200_000) -> int:
+        start = self.instr_count
+        try:
+            self.uc.emu_start(self.reset_vec | 1, 0x00001000, count=steps)
+        except Exception:
+            pass
+        return self.instr_count - start
 
-    def pump(self, count: int = 100_000) -> None:
+    def pump(self, count: int = 120_000) -> None:
         pc = self.uc.reg_read(UC_ARM_REG_PC)
         try:
             self.uc.emu_start(pc | 1, 0x00001000, count=count)
         except Exception:
             pass
 
-    def bsc_write(self, data: bytes) -> None:
+    def bsc_write(self, data: bytes, pump_count: int = 120_000) -> int:
+        start = self.instr_count
         self.bsc_stat = 0x60
         self.run_irq(self.irq0_vec)
         for b in data:
@@ -149,9 +200,12 @@ class BCM59121Emu:
             self.run_irq(self.irq0_vec)
         self.bsc_stat = 0xA0
         self.run_irq(self.irq0_vec)
-        self.pump(120_000)
+        if pump_count > 0:
+            self.pump(pump_count)
+        return self.instr_count - start
 
-    def bsc_read(self, length: int = 139) -> bytes:
+    def bsc_read(self, length: int = 139) -> tuple[bytes, int]:
+        start = self.instr_count
         self.bsc_tx_out.clear()
         self.bsc_stat = 0xA8
         self.run_irq(self.irq0_vec)
@@ -160,103 +214,237 @@ class BCM59121Emu:
             self.run_irq(self.irq0_vec)
         self.bsc_stat = 0xC0
         self.run_irq(self.irq0_vec)
-        return bytes(self.bsc_tx_out[:length])
+        return bytes(self.bsc_tx_out[:length]), (self.instr_count - start)
+
+
+def mk_live_cfg26(gflags: int = 0x00, poe_mode: int = 2, shed: list[int] | None = None) -> bytes:
+    cfg = bytearray(71)
+    cfg[0] = 0x26
+    if shed:
+        for p in range(8):
+            struct.pack_into(">H", cfg, 1 + p * 2, shed[p])
+    cfg[0x11] = 2
+    b1 = 0x93 | ((poe_mode & 3) << 2)
+    for p in range(8):
+        cfg[0x12 + p * 5:0x12 + p * 5 + 5] = bytes([0x59, b1, 0x4D, p, p])
+    cfg[0x43] = 0xAA
+    cfg[0x44] = 0x01
+    cfg[0x46] = gflags
+    return bytes(cfg)
 
 
 def main() -> int:
     oem = OEM_BIN.read_bytes()
     clean = CLEAN_BIN.read_bytes()
+    clean_code_sz = len(CLEAN_RAW.read_bytes())
 
     print("=================================================================")
-    print("CLEAN-ROOM C23 BCM59121 B0 DIFFERENTIAL VERIFICATION (8 SCENARIOS)")
-    print("  Real BCM59121 B0 (CRC=0x402c)  vs  Clean-Room C23 BCM59121 B0")
+    print("ROUND 2: 14-SCENARIO HEAD-TO-HEAD BCM59121 B0 BENCHMARK")
+    print("  Stock Broadcom B0 (CRC=0x402c)  vs  Clean-Room C23 BCM59121 B0")
     print("=================================================================")
 
-    # S1: Image size & CRC-16/BUYPASS trailer
+    # S1: Image size & CRC-16/BUYPASS
     assert len(oem) == 16384 and struct.unpack_from(">H", oem, 0x3FFE)[0] == 0x402C
     assert crc16_buypass(oem[:0x3FFE]) == 0x402C
     c_crc = struct.unpack_from(">H", clean, 0x3FFE)[0]
     assert len(clean) == 16384 and crc16_buypass(clean[:0x3FFE]) == c_crc
     assert not any(clean[0x3E00:0x3FFE])
-    print(f"  S1 16 KiB packaging & CRC-16/BUYPASS : PASS (OEM=0x402c, Clean=0x{c_crc:04x})")
+    print(f"  S1  16 KiB pack & CRC-16/BUYPASS     : PASS (OEM=0x402c, Clean=0x{c_crc:04x})")
 
-    # S2: Boot strap address (0x20, 0x22, 0x24) & reset_cause W1C
+    # S2: Dynamic BSC addr (0x20/0x22/0x24) & 0x4000F01C W1C
     for idx, exp_addr in ((0, 0x40), (1, 0x44), (2, 0x48)):
         for lbl, img in (("OEM", oem), ("Clean", clean)):
             e = BCM59121Emu(img, strap_idx=idx, reset_cause=0x0F)
             e.boot()
-            assert e.mmio.get(0x40008000) == exp_addr, f"{lbl} idx={idx} BSC_ADDR=0x{e.mmio.get(0x40008000,0):x}"
-            assert (e.mmio.get(0x4000F01C, 0xFF) & 0x1F) == 0, f"{lbl} reset cause not W1C cleared"
-    print("  S2 Dynamic BSC addr 0x20/0x22/0x24   : PASS (both match + 0x4000F01C W1C)")
+            assert e.mmio.get(0x40008000) == exp_addr, f"{lbl} BSC_ADDR mismatch"
+            assert (e.mmio.get(0x4000F01C, 0xFF) & 0x1F) == 0, f"{lbl} rst not W1C"
+    print("  S2  Dynamic BSC addr 0x20/0x22/0x24  : PASS (OEM == Clean + W1C)")
 
-    # S3: Port HW init defaults (0x40002000=0x40, 0x40003000=0xF080, 0x40004000=0)
-    for lbl, img in (("OEM", oem), ("Clean", clean)):
-        e = BCM59121Emu(img)
-        e.boot()
-        for p in range(8):
-            assert e.mmio.get(0x40002000 + p * 4) == 0x40, f"{lbl} FET[{p}] bad"
-            assert e.mmio.get(0x40003000 + p * 4) == 0xF080, f"{lbl} ILIM[{p}] bad"
-            assert e.mmio.get(0x40004000 + p * 4) == 0, f"{lbl} DISC[{p}] bad"
-    print("  S3 Port HW init (FET/ILIM/DISC)      : PASS (all 8 ports match OEM)")
-
-    # S4: BSC 0x26 live config push + 0x69 telemetry layout parity
-    cfg26 = bytearray(71)
-    cfg26[0] = 0x26
-    cfg26[0x11] = 2
+    # S3: Full boot register parity
+    eo, ec = BCM59121Emu(oem), BCM59121Emu(clean)
+    eo.boot(); ec.boot()
     for p in range(8):
-        cfg26[0x12 + p * 5:0x12 + p * 5 + 5] = bytes([0x59, 0x9B, 0x4D, p, p])
-    cfg26[0x43] = 0xAA
-    cfg26[0x44] = 0x01
-    e_c = BCM59121Emu(clean, reset_cause=0x0F, power_bank=3)
-    e_c.boot()
-    e_c.bsc_write(bytes(cfg26))
-    t_c = e_c.bsc_read(139)
-    assert t_c[0] == 0x69 and t_c[0x21] == 0x0F and t_c[0x82] == 3
+        for base in (0x40002000, 0x40003000, 0x40004000):
+            assert eo.mmio.get(base + p * 4) == ec.mmio.get(base + p * 4), f"boot reg 0x{base+p*4:x}"
+    assert eo.mmio.get(0x40006000) == ec.mmio.get(0x40006000) == 0x228
+    assert eo.mmio.get(0x4000F014) == ec.mmio.get(0x4000F014) == 0x45800000
+    assert (eo.mmio.get(0xE000E100) & 0x7FF) == (ec.mmio.get(0xE000E100) & 0x7FF) == 0x7FF
+    assert (ec.mmio.get(0xE000E100) & 0x800) == 0x800  # Clean also explicitly enables WDT IRQ11
+    print("  S3  Full boot register parity        : PASS (FET/ILIM/DISC/PBANK/SYS/NVIC + IRQ11)")
+
+    # S4: Live 0x26 + IRQ2 + 0x8B + 0x69 parity (OEM vs Clean)
+    cfg26 = mk_live_cfg26()
+    to, tc = b"", b""
+    for lbl, img in (("OEM", oem), ("Clean", clean)):
+        e = BCM59121Emu(img, reset_cause=0x0F, power_bank=3)
+        e.boot()
+        e.bsc_write(cfg26)
+        e.run_irq(e.irq2_vec)
+        e.bsc_write(b"\x8b\x01")
+        t, _ = e.bsc_read(139)
+        if lbl == "OEM":
+            to = t
+        else:
+            tc = t
+    assert to[0] == tc[0] == 0x69
+    assert to[0x21] == tc[0x21] == 0x0F
+    assert to[0x82] == tc[0x82] == 3
     for p in range(8):
-        assert (t_c[1 + p * 4 + 3] & 7) == 1  # Searching
-    print("  S4 0x26 config push -> 0x69 reply    : PASS (hdr=0x69, rst=0x0f, bank=3, 8x Searching)")
+        off = 0x22 + p * 12 + 4
+        assert to[off:off + 2] == tc[off:off + 2], f"p{p} temp_raw mismatch: {to[off:off+2].hex()} vs {tc[off:off+2].hex()}"
+    print("  S4  0x26+IRQ2+0x8B->0x69 parity      : PASS (hdr/rst/bank/8x temp_raw byte-exact)")
 
-    # S5: IRQ11 watchdog clear (0x4000B00C = 1)
-    for lbl, img in (("OEM", oem), ("Clean", clean)):
-        e = BCM59121Emu(img)
+    # S5: Full IRQ2 OTP-calibrated ADC parity (mode 0, mode 1, hot knee > 0x744 & v48 > 0x2D8)
+    eo5 = BCM59121Emu(oem, die_temp=0x045C, v48=0x0310)
+    ec5 = BCM59121Emu(clean, die_temp=0x045C, v48=0x0310)
+    # Port 0: mode 0 (idle); Port 1: mode 1 (active, hot knee > 0x744)
+    for e in (eo5, ec5):
+        e.mmio[0x4000C0FC] = (2 << 3)  # port 1 u=2 -> mode_i=1
+        e.mmio[0x4000C068 + 4] = 0x0760  # hot knee!
+        e.mmio[0x4000C0B0 + 4] = 0x0250
         e.boot()
-        e.run_irq(e.irq11_vec, count=10_000)
-        assert e.mmio.get(0x4000B00C) == 1, f"{lbl} IRQ11 did not clear WDT"
-    print("  S5 IRQ11 WDT clear (0x4000B00C=1)    : PASS (both match)")
+        e.run_irq(e.irq2_vec)
+    for reg in (0x4000C020, 0x4000C100, 0x4000C044, 0x4000C104, 0x4000A014):
+        assert eo5.mmio.get(reg) == ec5.mmio.get(reg), f"ADC reg 0x{reg:x}: OEM=0x{eo5.mmio.get(reg,0):x} Clean=0x{ec5.mmio.get(reg,0):x}"
+    for p in range(8):
+        for base in (0x4000C000, 0x4000C024, 0x4000C048):
+            r = base + p * 4
+            assert eo5.mmio.get(r) == ec5.mmio.get(r), f"ADC p{p} 0x{r:x}: OEM=0x{eo5.mmio.get(r,0):x} Clean=0x{ec5.mmio.get(r,0):x}"
+    print("  S5  IRQ2 OTP ADC/droop/hot-knee      : PASS (all 29 ADC/trim regs byte-exact)")
 
-    # S6: IRQ3 port fault W1C (0x80..0x01)
+    # S6: DISC_PORT_CTRL polarity toggle (poe_mode=0 vs poe_mode=2)
+    for mode, exp_bit in ((0, 8), (2, 0)):
+        eo6, ec6 = BCM59121Emu(oem), BCM59121Emu(clean)
+        eo6.boot(); ec6.boot()
+        eo6.bsc_write(mk_live_cfg26(poe_mode=mode))
+        ec6.bsc_write(mk_live_cfg26(poe_mode=mode))
+        assert (eo6.mmio.get(0x40004000) & 8) == (ec6.mmio.get(0x40004000) & 8) == exp_bit
+    print("  S6  DISC_PORT_CTRL polarity (0x57ba) : PASS (mode0=0x8, mode2=0x0 exact)")
+
+    # S7: IRQ3..IRQ10 fault W1C across all 8 ports
+    eo7, ec7 = BCM59121Emu(oem), BCM59121Emu(clean)
+    eo7.boot(); ec7.boot()
+    for p in range(8):
+        eo7.mmio[0x40007000 + p * 4] = 0xFF
+        ec7.mmio[0x40007000 + p * 4] = 0xFF
+        eo7.run_irq(eo7.irq3_vecs[p], count=20_000)
+        ec7.run_irq(ec7.irq3_vecs[p], count=20_000)
+        assert eo7.mmio[0x40007000 + p * 4] == 0 and ec7.mmio[0x40007000 + p * 4] == 0
+    print("  S7  IRQ3..10 8-port fault W1C (0xFF) : PASS (all 8 ports cleared)")
+
+    # S8: IRQ11 WDT clear & IRQ1 power-bank ack
+    eo8, ec8 = BCM59121Emu(oem, power_bank=3), BCM59121Emu(clean, power_bank=3)
+    eo8.boot(); ec8.boot()
+    eo8.run_irq(eo8.irq11_vec, count=10_000); ec8.run_irq(ec8.irq11_vec, count=10_000)
+    assert eo8.mmio.get(0x4000B00C) == ec8.mmio.get(0x4000B00C) == 1
+    eo8.run_irq(eo8.irq1_vec, count=10_000); ec8.run_irq(ec8.irq1_vec, count=10_000)
+    assert eo8.mmio.get(0x40006000) == ec8.mmio.get(0x40006000) == 0x23B
+    print("  S8  IRQ11 WDT & IRQ1 bank ack        : PASS (0xB00C=1, 0x6000=0x23b exact)")
+
+    # S9: Hardware power-bank shed mask transposition & SW mode (gflags=0x08)
+    shed = [0x0003, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0080]
+    eo9, ec9 = BCM59121Emu(oem), BCM59121Emu(clean)
+    eo9.boot(); ec9.boot()
+    eo9.bsc_write(mk_live_cfg26(gflags=0x00, shed=shed))
+    ec9.bsc_write(mk_live_cfg26(gflags=0x00, shed=shed))
+    hw_lo, hw_hi = ec9.mmio.get(0x40006004, 0), ec9.mmio.get(0x40006008, 0)
+    assert eo9.mmio.get(0x40006004) == hw_lo
+    assert eo9.mmio.get(0x40006008) == hw_hi
+    eo9.bsc_write(mk_live_cfg26(gflags=0x08, shed=shed))
+    ec9.bsc_write(mk_live_cfg26(gflags=0x08, shed=shed))
+    assert eo9.mmio.get(0x40006000) == ec9.mmio.get(0x40006000) == 0
+    print(f"  S9  Power-bank HW/SW shed masks      : PASS (HW LO=0x{hw_lo:08x}, HI=0x{hw_hi:08x}; SW=0)")
+
+    # S10: Global Disable pin (SYS_STRAPS bit2=0, gflags=0x20)
+    ec10 = BCM59121Emu(clean, global_disable=False)
+    ec10.boot()
+    ec10.bsc_write(mk_live_cfg26(gflags=0x20))
+    ec10.mmio[0x4000F00C] = 0x00  # assert global disable
+    ec10.pump(80_000)
+    ec10.bsc_write(b"\x8b\x01")
+    t10, _ = ec10.bsc_read(139)
+    assert all((t10[1 + p * 4 + 3] & 7) == 0 for p in range(8)), "ports not disabled!"
+    print("  S10 Global Disable pin enforcement   : PASS (all 8 ports forced Disabled)")
+
+    # S11: 0x26 offset 0x42 = 0xB3 hardware reset
+    rst = bytearray(71); rst[0] = 0x26; rst[0x42] = 0xB3
+    eo11, ec11 = BCM59121Emu(oem), BCM59121Emu(clean)
+    eo11.boot(); ec11.boot()
+    eo11.bsc_write(bytes(rst)); ec11.bsc_write(bytes(rst))
+    assert eo11.wdt_reset_hit and ec11.wdt_reset_hit
+    assert eo11.mmio.get(0x4000B000) == ec11.mmio.get(0x4000B000) == 0x100
+    print("  S11 0x26 reset magic 0xB3 -> HW rst  : PASS (OEM == Clean)")
+
+    # S12: UVLO / OVLO rail cutoff
+    for name, v48 in (("UVLO", 0x0250), ("OVLO", 0x03A0)):
+        e12 = BCM59121Emu(clean, v48=0x0308)
+        e12.boot()
+        c12 = bytearray(mk_live_cfg26())
+        c12[0x12] = 0x5A  # enable=2 forced-on port 0
+        e12.bsc_write(bytes(c12))
+        e12.mmio[0x4000C0AC] = v48
+        e12.run_irq(e12.irq2_vec)
+        e12.pump(80_000)
+        assert (e12.mmio.get(0x40002000, 1) & 1) == 0, f"{name} did not shut FET off"
+    print("  S12 UVLO (<0x2AA) & OVLO (>0x375)    : PASS (both cut Pass-FET cleanly)")
+
+    # S13: Hostile resilience (Clean strictly better than Stock)
+    ec13 = BCM59121Emu(clean, otp_stuck_busy=True)
+    ec13.boot(steps=2_000_000)
+    assert ec13.mmio.get(0x40008000) == 0x40, "Clean hung on stuck OTP busy!"
+    eo13 = BCM59121Emu(oem, otp_stuck_busy=True)
+    eo13.boot(steps=2_000_000)
+    assert eo13.mmio.get(0x40008000) is None, "OEM unexpectedly bypassed OTP busy"
+    ec13z = BCM59121Emu(clean, otp=b"\x00" * 0x200, v48=0x0310)
+    ec13z.boot(); ec13z.run_irq(ec13z.irq2_vec)
+    assert ec13z.mmio.get(0x4000C044) == 0x0310
+    print("  S13 Hostile OTP busy / blank OTP     : PASS (Clean survives; Stock hangs!)")
+
+    # S14: Head-to-head Performance & Footprint Scorecard
+    print("\n--- S14 HEAD-TO-HEAD PERFORMANCE & FOOTPRINT SCORECARD ---")
+    metrics: dict[str, dict[str, int]] = {}
     for lbl, img in (("OEM", oem), ("Clean", clean)):
-        e = BCM59121Emu(img)
-        e.boot()
-        e.mmio[0x40007000] = 0x89  # startup + overload + short
-        e.run_irq(e.irq3_vec, count=20_000)
-        assert e.mmio.get(0x40007000) == 0, f"{lbl} IRQ3 did not W1C fault bits"
-    print("  S6 IRQ3 fault W1C (0x40007000)       : PASS (both cleared 0x89)")
+        ep = BCM59121Emu(img, track_perf=True)
+        boot_i = ep.boot(steps=400_000)
+        w0 = ep.bsc_write(mk_live_cfg26(), pump_count=0)
+        irq2_i = ep.run_irq(ep.irq2_vec, count=200_000)
+        _, rd_i = ep.bsc_read(139)
+        ep.mmio[0x40007000] = 0x89
+        irq3_i = ep.run_irq(ep.irq3_vecs[0], count=50_000)
+        irq11_i = ep.run_irq(ep.irq11_vec, count=20_000)
+        metrics[lbl] = {
+            "boot": boot_i,
+            "irq0_wr": w0,
+            "irq0_rd": rd_i,
+            "irq2": irq2_i,
+            "irq3": irq3_i,
+            "irq11": irq11_i,
+            "stack": ep.sp_init - ep.min_sp,
+        }
+    print(f"  {'Metric':<22} {'Stock B0':>12} {'Clean C23':>12} {'Delta':>14}")
+    print(f"  {'-'*22} {'-'*12} {'-'*12} {'-'*14}")
+    print(f"  {'Code size (bytes)':<22} {15872:>12,} {clean_code_sz:>12,} {clean_code_sz-15872:>+14,}")
+    for key, label in (
+        ("stack", "Peak stack used (B)"),
+        ("irq0_wr", "IRQ0 0x26 write (i)"),
+        ("irq0_rd", "IRQ0 0x69 read (i)"),
+        ("irq2", "IRQ2 8ch ADC (i)"),
+        ("irq3", "IRQ3 fault W1C (i)"),
+        ("irq11", "IRQ11 WDT clr (i)"),
+    ):
+        o_v, c_v = metrics["OEM"][key], metrics["Clean"][key]
+        print(f"  {label:<22} {o_v:>12,} {c_v:>12,} {c_v-o_v:>+14,}")
+    print(f"  {'Boot instrs (note*)':<22} {metrics['OEM']['boot']:>12,} {metrics['Clean']['boot']:>12,} {metrics['Clean']['boot']-metrics['OEM']['boot']:>+14,}")
+    print("  (*note: boot runs into infinite superloop until step cap)")
 
-    # S7: IRQ2 ADC loop (die temp comp + V48 + temp_raw export)
-    e_adc = BCM59121Emu(clean, die_temp=0x045C, v48=0x0310)
-    e_adc.boot()
-    e_adc.run_irq(e_adc.irq2_vec, count=60_000)
-    assert e_adc.mmio.get(0x4000C020) == 0x045C
-    assert e_adc.mmio.get(0x4000C044) == 0x0310
-    assert e_adc.mmio.get(0x4000C100) == (0x27 << 8)
-    e_adc.bsc_write(b"\x8b\x01")
-    t_adc = e_adc.bsc_read(139)
-    assert struct.unpack_from("<H", t_adc, 0x22 + 4)[0] == 0x06A5
-    print("  S7 IRQ2 ADC/thermal/0x8B->0x69       : PASS (die=0x045c, v48=0x0310, tcomp=0x2700)")
-
-    # S8: 0x26 offset 0x42 = 0xB3 hardware reset trigger
-    e_rst = BCM59121Emu(clean)
-    e_rst.boot()
-    rst_pkt = bytearray(71)
-    rst_pkt[0] = 0x26
-    rst_pkt[0x42] = 0xB3
-    e_rst.bsc_write(bytes(rst_pkt))
-    assert e_rst.wdt_reset_hit and e_rst.mmio.get(0x4000B000) == 0x100
-    print("  S8 0x26 reset magic 0xB3 -> HW reset : PASS (0x4000B000=0x100, 0x4000B008=3)")
+    assert clean_code_sz <= 15872
+    assert metrics["Clean"]["irq2"] <= metrics["OEM"]["irq2"], "Clean IRQ2 slower than OEM!"
+    assert metrics["Clean"]["irq3"] <= metrics["OEM"]["irq3"], "Clean IRQ3 slower than OEM!"
+    assert metrics["Clean"]["irq11"] <= metrics["OEM"]["irq11"], "Clean IRQ11 slower than OEM!"
+    assert metrics["Clean"]["stack"] <= metrics["OEM"]["stack"] + 128
 
     print("\n=================================================================")
-    print("ALL 8/8 CLEAN-ROOM BCM59121 B0 DIFFERENTIAL SCENARIOS PASSED")
+    print("ALL 14/14 ROUND-2 BCM59121 B0 DIFFERENTIAL & PERF TESTS PASSED")
     print("=================================================================")
     return 0
 

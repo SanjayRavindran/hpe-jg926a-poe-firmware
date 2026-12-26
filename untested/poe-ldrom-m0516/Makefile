@@ -4,7 +4,7 @@ OBJCOPY    := $(CROSS)objcopy
 SIZE       := $(CROSS)size
 HOST_CC    := gcc
 PYTHON     := python3
-SIM_PYTHON ?= ../.venv/bin/python3
+SIM_PYTHON ?= $(if $(wildcard ../../.venv/bin/python3),../../.venv/bin/python3,python3)
 
 TARGET     := m0516lde1_ldrom
 BUILD_DIR  := build

@@ -14,21 +14,24 @@ static uint8_t  g_bank = 0u;
 static uint8_t  g_reset_called = 0u;
 static uint8_t  g_det[8];
 static uint16_t g_cls_raw[8];
+static uint8_t  g_gdis = 0u;
 
 static void stub_set_fet(uint8_t p, uint8_t on, uint8_t fp) { g_fet_on[p] = on; g_fet_4p[p] = fp; }
 static void stub_set_ilim(uint8_t p, uint8_t v)             { g_ilim[p] = v; }
 static void stub_hw_reset(void)                             { g_reset_called = 1u; }
 static uint8_t  stub_read_bank(void)                        { return g_bank; }
+static uint8_t  stub_read_gdis(void)                        { return g_gdis; }
 static uint16_t stub_read_class(uint8_t p)                  { return g_cls_raw[p]; }
 static uint8_t  stub_read_det(uint8_t p)                    { return g_det[p]; }
 
 static const bcm_hal_ops_t k_stub_ops = {
-    .set_fet            = stub_set_fet,
-    .set_ilim           = stub_set_ilim,
-    .hw_reset           = stub_hw_reset,
-    .read_power_bank    = stub_read_bank,
-    .read_class_raw     = stub_read_class,
-    .read_detect_result = stub_read_det,
+    .set_fet             = stub_set_fet,
+    .set_ilim            = stub_set_ilim,
+    .hw_reset            = stub_hw_reset,
+    .read_power_bank     = stub_read_bank,
+    .read_global_disable = stub_read_gdis,
+    .read_class_raw      = stub_read_class,
+    .read_detect_result  = stub_read_det,
 };
 
 static uint16_t read_le16(const uint8_t *p)
@@ -44,6 +47,7 @@ static void reset_stubs(void)
     memset(g_det, BCM_DET_OPEN, sizeof(g_det));
     memset(g_cls_raw, 0, sizeof(g_cls_raw));
     g_bank = 0u;
+    g_gdis = 0u;
     g_reset_called = 0u;
 }
 
@@ -195,6 +199,63 @@ static void test_reset_magic_b3(void)
     printf("  [PASS] 6. 0x26 offset 0x42 = 0xB3 hardware reset trigger\n");
 }
 
+static void test_caseD5e_poe_plus_limits_and_16x_boxcar(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    st.global_limit_mode = 2u; /* 312 dW */
+    st.margin_dw = 10u;
+    st.cfg[0].pair_mode = 3u;
+    st.cfg[0].class_en = 1u;
+    st.cfg[0].limit_type = 1u;
+    st.status[0].s[0] = (4u << 3u); /* Class 4 */
+    assert(bcm_is_high_power_mode(&st, 0u) == 1u);
+    assert(bcm_calc_port_limit_dw(&st, 0u) == 322u); /* 312 + 10 */
+    st.status[0].s[0] = (2u << 3u); /* Class 2 */
+    assert(bcm_is_high_power_mode(&st, 0u) == 0u);
+    assert(bcm_calc_port_limit_dw(&st, 0u) == 84u);  /* 74 + 10 */
+
+    /* 16x boxcar telemetry mode */
+    st.avg[0].avg_mode = 1u;
+    st.status[0].s[1] |= 0x08u;
+    st.v_raw[0] = 0x0330u;
+    st.i_raw[0] = 0x0400u;
+    for (int i = 0; i < 15; ++i) {
+        bcm_telemetry_update(&st);
+        assert(st.telem[0].voltage_raw == 0u);
+    }
+    bcm_telemetry_update(&st);
+    assert(st.telem[0].voltage_raw == 0x0330u);
+    assert(st.telem[0].current_ma > 0u && st.telem[0].power_dw > 0u);
+    printf("  [PASS] 7. 0x7c20 PoE+ Class-4 power limit & 16x boxcar averaging\n");
+}
+
+static void test_global_disable_and_4byte_clear(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    uint8_t rx[BCM_CFG_LEN] = { 0 };
+    rx[0] = BCM_CFG_CMD;
+    rx[0x12] = 0x59u; rx[0x13] = 0x9Bu; rx[0x14] = 0x4Du;
+    rx[0x46] = 0x20u; /* enable Global Disable enforcement */
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    st.telem[0].event_nibbles = 0x11u;
+    st.telem[0].retry_cnt = 5u;
+    st.telem[0].class_fault_cnt = 2u;
+    st.telem[0].sample_cnt = 99u;
+    rx[0x3A] = 0x04u; /* clear all 4 bytes matching 0x7a82 */
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    assert(st.telem[0].event_nibbles == 0u && st.telem[0].retry_cnt == 0u &&
+           st.telem[0].class_fault_cnt == 0u && st.telem[0].sample_cnt == 0u);
+
+    g_gdis = 1u;
+    bcm_enforce_global_disable(&st);
+    assert(st.cfg[0].enable == 0u && (st.status[0].s[3] & 7u) == BCM_ST_DISABLED);
+    printf("  [PASS] 8. Global Disable pin enforcement & 4-byte 0x7a82 counter clear\n");
+}
+
 int main(void)
 {
     printf("=================================================================\n");
@@ -206,6 +267,8 @@ int main(void)
     test_uvlo_ovlo_and_bank_shed();
     test_telemetry_scaling_and_ilim();
     test_reset_magic_b3();
-    printf("ALL 6/6 BCM59121 B0 HOST UNIT TESTS PASSED\n");
+    test_caseD5e_poe_plus_limits_and_16x_boxcar();
+    test_global_disable_and_4byte_clear();
+    printf("ALL 8/8 BCM59121 B0 HOST UNIT TESTS PASSED\n");
     return 0;
 }

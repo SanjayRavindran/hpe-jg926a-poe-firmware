@@ -150,6 +150,7 @@ typedef struct {
     void (*set_disc_mode)(uint8_t port, uint8_t mode);
     void (*set_class_pulse)(uint8_t bank, uint8_t port, uint8_t on);
     void (*set_pbank_masks)(const uint16_t shed_hw[BCM_PORTS]);
+    void (*set_pbank_mode)(uint8_t sw_mode, uint8_t bank);
     void (*hw_reset)(void);
     uint8_t (*read_power_bank)(void);
     uint8_t (*read_global_disable)(void);
@@ -188,6 +189,7 @@ typedef struct {
 
 /* Math helpers (src/bcm59121_math.c) */
 [[nodiscard]] uint16_t bcm_crc16_buypass(const uint8_t *data, size_t len);
+[[nodiscard]] uint8_t  bcm_is_high_power_mode(const bcm_state_t *st, uint8_t port);
 [[nodiscard]] uint16_t bcm_calc_port_limit_dw(const bcm_state_t *st, uint8_t port);
 [[nodiscard]] uint8_t  bcm_calc_ilim_reg(const bcm_state_t *st, uint8_t port);
 [[nodiscard]] uint8_t  bcm_classify_current(uint16_t raw_i);
@@ -202,6 +204,7 @@ void bcm_pack_telemetry_69(bcm_state_t *st, uint8_t *tx);
 void bcm_handle_port_fault(bcm_state_t *st, uint8_t port, uint32_t pirq_stat);
 void bcm_check_rails(bcm_state_t *st);
 void bcm_check_power_bank(bcm_state_t *st);
+void bcm_enforce_global_disable(bcm_state_t *st);
 void bcm_soft_reset_port(bcm_state_t *st, uint8_t port);
 void bcm_systick_10ms(bcm_state_t *st);
 void bcm_fsm_step(bcm_state_t *st);

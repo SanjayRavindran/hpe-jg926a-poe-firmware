@@ -5,6 +5,7 @@
 #include "bcm59121_core.h"
 
 static constexpr uint8_t  k_pbank_bit[8]   = { 0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x20u, 0x40u, 0x80u };
+static constexpr uint8_t  k_4pair_ilim[4]  = { 0x7Fu, 0x96u, 0xB2u, 0xD1u }; /* exact 0x7D88 */
 static constexpr uint16_t k_pbank_mask[16] = {
     0x0001u, 0x0002u, 0x0004u, 0x0008u, 0x0010u, 0x0020u, 0x0040u, 0x0080u,
     0x0100u, 0x0200u, 0x0400u, 0x0800u, 0x1000u, 0x2000u, 0x4000u, 0x8000u,
@@ -101,7 +102,7 @@ void bcm_chip_init(bcm_state_t *st, uint8_t reset_cause, const bcm_hal_ops_t *op
         decode_port_cfg(&st->cfg[p], def);
         st->status[p].s[0] = 0x00u;
         st->status[p].s[1] = 0x00u;
-        st->status[p].s[2] = 0x30u;
+        st->status[p].s[2] = 0x00u; /* exact stock boot init */
         st->status[p].s[3] = BCM_ST_DISABLED;
         st->cb[p].fsm_state = FSM_DISABLED;
         st->cb[p].ilim_reg  = 0xF0u;
@@ -111,6 +112,9 @@ void bcm_chip_init(bcm_state_t *st, uint8_t reset_cause, const bcm_hal_ops_t *op
     if (st->ops != nullptr && st->ops->read_power_bank != nullptr) {
         st->power_bank = st->ops->read_power_bank();
         st->last_power_bank = st->power_bank;
+    }
+    if (st->ops != nullptr && st->ops->set_pbank_mode != nullptr) {
+        st->ops->set_pbank_mode(0u, st->power_bank);
     }
 }
 
@@ -186,12 +190,22 @@ void bcm_apply_config_26(bcm_state_t *st, const uint8_t *rx, size_t len)
     for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
         st->shed_masks_cfg[p] = read_be16(&rx[0x01u + (size_t)p * 2u]);
     }
+    const uint8_t prev_gflags = st->global_flags;
     st->global_flags      = rx[0x46];
+    if (((prev_gflags ^ st->global_flags) & 0x08u) != 0u &&
+        st->ops != nullptr && st->ops->set_pbank_mode != nullptr) {
+        st->ops->set_pbank_mode((uint8_t)((st->global_flags & 0x08u) != 0u), st->power_bank);
+    }
     st->global_limit_mode = rx[0x11];
     st->uvlo_thresh       = (uint16_t)((st->uvlo_thresh & 0xFF00u) | (uint16_t)rx[0x43]);
     st->ovlo_thresh       = (uint16_t)(0x374u + (uint16_t)rx[0x44]);
     st->margin_dw         = rx[0x45];
     update_pbank_masks(st);
+
+    const uint8_t gdis_active = (uint8_t)(st->ops != nullptr &&
+                                          st->ops->read_global_disable != nullptr &&
+                                          st->ops->read_global_disable() != 0u);
+    const uint8_t gdis_gate = (uint8_t)(((st->global_flags & 0x10u) != 0u) && (gdis_active != 0u));
 
     for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
         const uint8_t prev_en   = st->cfg[p].enable;
@@ -203,7 +217,7 @@ void bcm_apply_config_26(bcm_state_t *st, const uint8_t *rx, size_t len)
             st->ops->set_disc_mode(p, st->cfg[p].poe_mode);
         }
 
-        if (st->cfg[p].enable != prev_en) {
+        if (gdis_gate == 0u && st->cfg[p].enable != prev_en) {
             if (st->cfg[p].enable == 0u) {
                 bcm_soft_reset_port(st, p);
             } else if (st->cfg[p].enable >= 2u) {
@@ -226,15 +240,18 @@ void bcm_apply_config_26(bcm_state_t *st, const uint8_t *rx, size_t len)
             bcm_soft_reset_port(st, p);
         }
         if ((act & 0x04u) != 0u) {
+            /* Clear all 4 counter bytes matching 0x7A82 */
             st->telem[p].event_nibbles   = 0u;
             st->telem[p].retry_cnt       = 0u;
             st->telem[p].class_fault_cnt = 0u;
+            st->telem[p].sample_cnt      = 0u;
         }
         if ((act & 0x08u) != 0u) {
-            /* 4-pair grant / turn-on edge */
+            /* 4-pair grant / high-current ILIM from 0x7D88 matching 0x5E5A */
             if (st->cfg[p].enable != 0u) {
                 fet_ctrl(st, p, 1u, 1u);
-                st->cb[p].ilim_reg = bcm_calc_ilim_reg(st, p);
+                st->status[p].s[1] |= 0x80u;
+                st->cb[p].ilim_reg = k_4pair_ilim[st->global_limit_mode & 3u];
                 if (st->ops != nullptr && st->ops->set_ilim != nullptr) {
                     st->ops->set_ilim(p, st->cb[p].ilim_reg);
                 }
@@ -472,11 +489,30 @@ void bcm_class_step(bcm_state_t *st)
     }
 }
 
+void bcm_enforce_global_disable(bcm_state_t *st)
+{
+    if (st == nullptr || ((st->global_flags & 0x20u) == 0u)) {
+        return;
+    }
+    if (st->ops == nullptr || st->ops->read_global_disable == nullptr) {
+        return;
+    }
+    if (st->ops->read_global_disable() != 0u) {
+        for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
+            if (st->cfg[p].enable != 0u || ((st->status[p].s[1] & 0x08u) != 0u)) {
+                st->cfg[p].enable = 0u;
+                bcm_soft_reset_port(st, p);
+            }
+        }
+    }
+}
+
 void bcm_fsm_step(bcm_state_t *st)
 {
     if (st == nullptr) {
         return;
     }
+    bcm_enforce_global_disable(st);
     bcm_class_step(st);
     bcm_check_rails(st);
     bcm_check_power_bank(st);

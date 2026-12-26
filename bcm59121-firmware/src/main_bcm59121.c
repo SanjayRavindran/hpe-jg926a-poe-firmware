@@ -18,6 +18,21 @@ static uint8_t g_bsc_rx_buf[BCM_BSC_BUF_MAX];
 static uint8_t g_bsc_tx_buf[BCM_BSC_BUF_MAX];
 static uint32_t g_otp_word1;
 static uint32_t g_otp_word30;
+static int8_t   g_port_trim_base[BCM_PORTS];
+static int8_t   g_port_trim_curr[BCM_PORTS];
+static uint16_t g_port_v_trim_adj[BCM_PORTS];
+
+static inline int32_t otp_s32(uint32_t off)
+{
+    return (int32_t)BCM_REG32(BCM_OTP_BASE + off);
+}
+
+static inline int32_t clamp_s32(int32_t v, int32_t lo, int32_t hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
 
 /* Hardware callbacks binding bcm59121_core to BCM59121 B0 MMIO */
 static void hw_set_fet(uint8_t port, uint8_t on, uint8_t four_pair)
@@ -44,8 +59,9 @@ static void hw_set_ilim(uint8_t port, uint8_t ilim_reg)
 
 static void hw_set_disc_mode(uint8_t port, uint8_t mode)
 {
+    /* Exact polarity from stock BCM59121 B0 0x57ba.c */
     uint32_t val = DISC_PORT_CTRL(port);
-    if (mode == 2u) {
+    if (mode == 0u) {
         val |= (1u << 3u);
     } else {
         val &= ~(1u << 3u);
@@ -56,6 +72,20 @@ static void hw_set_disc_mode(uint8_t port, uint8_t mode)
 static void hw_set_class_pulse(uint8_t bank, uint8_t port, uint8_t on)
 {
     CLASS_BANK_CTRL(bank) = (on != 0u) ? ((((uint32_t)(port & 3u)) << 2u) | 1u) : 0u;
+}
+
+static void hw_set_pbank_mode(uint8_t sw_mode, uint8_t bank)
+{
+    /* Exact register behavior from stock BCM59121 B0 0x4e9c.c */
+    if (sw_mode != 0u) {
+        PBANK_CTRL    = 0u;
+        PBANK_SHED_LO = 0u;
+        PBANK_SHED_HI = 0u;
+        NVIC_ICER     = (1u << 1u);
+    } else {
+        PBANK_CTRL = (uint32_t)(bank & 7u) | 0x228u;
+        NVIC_ISER  = (1u << 1u);
+    }
 }
 
 static void hw_set_pbank_masks(const uint16_t shed_hw[BCM_PORTS])
@@ -129,6 +159,7 @@ static const bcm_hal_ops_t k_hw_ops = {
     .set_disc_mode       = hw_set_disc_mode,
     .set_class_pulse     = hw_set_class_pulse,
     .set_pbank_masks     = hw_set_pbank_masks,
+    .set_pbank_mode      = hw_set_pbank_mode,
     .hw_reset            = hw_reset,
     .read_power_bank     = hw_read_power_bank,
     .read_global_disable = hw_read_global_disable,
@@ -161,21 +192,32 @@ static void otp_load_trim(void)
         }
     }
     SYS_ANALOG_CFG = 0x45800000u;
+
+    /* Per-port OTP trim bytes & adjustment table matching 0x48e4 */
+    static constexpr uint16_t k_trim_adj[4] = { 0x0000u, 0xFCECu, 0x0521u, 0xFDCEu };
+    uint32_t w30 = g_otp_word30;
+    for (uint32_t p = 0u; p < BCM_PORTS; ++p) {
+        uint32_t w = (p < 4u) ? g_otp_word1 : 0u;
+        uint32_t f = (w >> (((p & 3u) * 5u) + 12u)) & 0x1Fu;
+        int32_t sf = (f > 15u) ? ((int32_t)f - 32) : (int32_t)f;
+        int8_t t = (int8_t)(sf * 2 + 0x5C);
+        g_port_trim_base[p]  = t;
+        g_port_trim_curr[p]  = t;
+        g_port_v_trim_adj[p] = k_trim_adj[w30 & 3u];
+        w30 >>= 2u;
+    }
+
     ADC_TEMP_COMP  = 0u;
 
     /* Packed 4-bit signed offsets matching 0x48E4 */
     uint32_t packed = 0u;
-    const int32_t base_off = (int32_t)BCM_REG32(BCM_OTP_BASE + 0xE0u);
+    const int32_t base_off = otp_s32(0xE0u);
     for (uint32_t p = 0u; p < BCM_PORTS; ++p) {
-        int32_t diff = -(base_off + (int32_t)BCM_REG32(BCM_OTP_BASE + 0xE4u + p * 4u));
-        int32_t off = diff / 16;
-        if (off > 7) off = 7;
-        if (off < -8) off = -8;
+        int32_t diff = -(base_off + otp_s32(0xE4u + p * 4u));
+        int32_t off = clamp_s32(diff / 16, -8, 7);
         packed |= ((uint32_t)off & 0xFu) << (p * 4u);
     }
     ADC_OFFSET_PACK = packed;
-    (void)g_otp_word1;
-    (void)g_otp_word30;
 
     NVIC_IPR0 &= 0xFF00FFFFu;
     NVIC_ISER  = (1u << 2u); /* Enable IRQ2 (ADC) */
@@ -215,14 +257,24 @@ static void port_hw_init(void)
     NVIC_ISER = (1u << 11u); /* WDT IRQ11 */
 }
 
-static void handle_port_irq(uint8_t port)
+static inline __attribute__((always_inline)) void handle_port_irq(uint8_t port)
 {
-    const uint32_t stat = PIRQ_PORT_STAT(port);
-    if (stat != 0u) {
-        bcm_handle_port_fault(&g_state, port, stat);
-        /* W1C matching 0x4F40 */
-        PIRQ_PORT_STAT(port) = stat & 0xFFu;
+    uint32_t s = PIRQ_PORT_STAT(port);
+    if (s == 0u) {
+        return;
     }
+    PIRQ_PORT_STAT(port) = s & 0xFFu;
+    uint32_t ev = g_state.cb[port].hw_events;
+    if (s & 0x80u) ev |= BCM_EV_STARTUP_FLT;
+    if (s & 0x40u) ev |= BCM_EV_TRIG;
+    if (s & 0x20u) ev |= BCM_EV_INRUSH_TO;
+    if (s & 0x10u) ev |= BCM_EV_RAMP_DONE;
+    if (s & 0x08u) ev |= BCM_EV_OVERLOAD;
+    if (s & 0x04u) ev |= BCM_EV_MPS_DISC;
+    if (s & 0x02u) ev |= BCM_EV_THERMAL;
+    if (s & 0x01u) ev |= BCM_EV_SHORT_ILIM;
+    g_state.cb[port].hw_events = (uint16_t)ev;
+    g_state.cb[port].pending   = 1u;
 }
 
 void SysTick_Handler(void)
@@ -300,34 +352,112 @@ void IRQ1_PBank_Handler(void)
 
 void IRQ2_ADC_Handler(void)
 {
-    /* Die temp & thermal droop compensation matching 0x4A06 */
-    const uint32_t raw_die = ADC_RAW_DIE_TEMP & 0xFFFFu;
-    const uint32_t die_off = BCM_REG32(BCM_OTP_BASE + 0x124u);
-    const uint32_t comp_die = (raw_die + die_off) & 0xFFFFu;
+    /* Full OTP-calibrated die temp, V48, per-port T/V/I & droop loop matching 0x4a06.c */
+    const uint32_t raw_die  = ADC_RAW_DIE_TEMP & 0xFFFFu;
+    const uint32_t comp_die = (raw_die + (uint32_t)otp_s32(0x124u)) & 0xFFFFu;
     ADC_COMP_DIE_TEMP = comp_die;
     g_state.die_temp_raw = (uint16_t)comp_die;
+    const int32_t dt_die = (int32_t)comp_die - (int32_t)BCM_TEMP_DIE_REF;
 
     uint32_t tcomp = 0u;
     if (comp_die < BCM_TEMP_DIE_KNEE) {
-        int32_t s = ((int32_t)BCM_TEMP_DIE_REF - (int32_t)comp_die) / 4 + 0x27;
-        if (s > 0x7F) s = 0x7F;
-        if (s < 0)    s = 0;
+        const int32_t s = clamp_s32(((int32_t)BCM_TEMP_DIE_REF - (int32_t)comp_die) / 4 + 0x27, 0, 0x7F);
         tcomp = (uint32_t)s & 0xFFu;
     }
     ADC_TEMP_COMP = tcomp << 8u;
 
-    /* 48 V rail sample */
-    const uint32_t raw_v48 = ADC_RAW_V48 & 0x3FFu;
-    g_state.v48_raw = (raw_v48 > 0u) ? (uint16_t)raw_v48 : BCM_V48_DEFAULT;
-    ADC_COMP_V48 = g_state.v48_raw;
-
-    /* Sample all 8 ports */
-    for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
-        g_state.v_raw[p] = (uint16_t)(ADC_RAW_V(p) & 0x3FFu);
-        g_state.i_raw[p] = (uint16_t)(ADC_RAW_I(p) & 0xFFFu);
-        g_state.t_raw[p] = (uint16_t)(ADC_RAW_TEMP(p) & 0xFFFFu);
-        ADC_COMP_I(p) = g_state.i_raw[p];
+    /* 48 V rail OTP calibration with graceful fallback when OTP is uncalibrated */
+    const int32_t otp_v48_g  = otp_s32(0x188u);
+    const int32_t otp_v48_tc = otp_s32(0x18Cu);
+    const int32_t otp_v48_o  = otp_s32(0x190u);
+    const int32_t otp_1c0    = otp_s32(0x1C0u);
+    const int32_t raw_v48    = (int32_t)(ADC_RAW_V48 & 0xFFFFu);
+    int32_t v48;
+    if (otp_v48_g != 0 || otp_v48_o != 0 || otp_1c0 != 0) {
+        v48 = (((raw_v48 - 0x2F) * (otp_v48_g * 0x200 + dt_die * otp_v48_tc)) >> 16) +
+              otp_v48_o + otp_1c0;
+        v48 = clamp_s32(v48, 0, 0x3FF);
+    } else {
+        v48 = (raw_v48 > 0) ? clamp_s32(raw_v48, 0, 0x3FF) : (int32_t)BCM_V48_DEFAULT;
     }
+    g_state.v48_raw = (uint16_t)v48;
+    ADC_COMP_V48    = (uint32_t)v48;
+
+    const int32_t otp_e0  = otp_s32(0xE0u);
+    const int32_t otp_1c4 = (int16_t)otp_s32(0x1C4u);
+    const int32_t otp_1c8 = (int16_t)otp_s32(0x1C8u);
+    const int32_t otp_1cc = otp_s32(0x1CCu);
+    const uint32_t adc_stat = ADC_STAT_PACK;
+
+    for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
+        const uint32_t off4 = (uint32_t)p * 4u;
+        const uint32_t u = (adc_stat >> (p * 3u)) & 7u;
+        const uint32_t mode_i = u >> 1u;
+        const int32_t raw_t = (int32_t)(ADC_RAW_TEMP(p) & 0xFFFFu);
+        const int32_t raw_v = (int32_t)(ADC_RAW_V(p) & 0xFFFFu);
+        const int32_t raw_i = (int32_t)(ADC_RAW_I(p) & 0xFFFFu);
+
+        /* Per-port temperature calibration (0x4a06) */
+        const int32_t comp_t = (((raw_t * (otp_s32(0x104u + off4) + 0x80)) >> 7) +
+                                otp_e0 + otp_s32(0xE4u + off4)) & 0xFFFF;
+        ADC_COMP_TEMP(p) = (uint32_t)comp_t;
+        g_state.t_raw[p] = (uint16_t)comp_t;
+        const int32_t dt_port = comp_t - (int32_t)BCM_TEMP_PORT_REF;
+
+        /* Per-port voltage calibration (0x4a06) */
+        const int32_t otp_vg = otp_s32(0x80u + off4);
+        const int32_t otp_vo = otp_s32(0xA0u + off4);
+        const int32_t otp_vc = otp_s32(0xC0u + off4);
+        int32_t comp_v;
+        if (otp_vg != 0 || otp_vo != 0 || otp_1c0 != 0) {
+            int32_t gv = ((raw_v - 0x2F) * (otp_vg * 0x200 + dt_die * otp_vc)) >> 16;
+            comp_v = ((u & 1u) == 0u) ? (otp_1c0 + otp_vo + gv)
+                                      : (otp_1cc + otp_vo * 0x16 + gv);
+            comp_v = clamp_s32(comp_v, 0, 0x3FF);
+        } else {
+            comp_v = clamp_s32(raw_v, 0, 0x3FF);
+        }
+        ADC_COMP_V(p)    = (uint32_t)comp_v;
+        g_state.v_raw[p] = (uint16_t)comp_v;
+
+        /* Preserve base trim byte */
+        g_port_trim_curr[p] = g_port_trim_base[p];
+        (void)g_port_v_trim_adj[p];
+
+        /* Per-port current calibration + V48 droop + hot-knee (0x4a06) */
+        int32_t comp_i = 0;
+        if (mode_i != 0u) {
+            int32_t off_i = otp_s32(0x20u + off4) + ((dt_port * otp_s32(0x60u + off4)) >> 8);
+            int32_t gain_i = otp_s32(0x00u + off4) * 0x200 + 0x10000 + dt_port * otp_s32(0x40u + off4);
+            int32_t droop = 0x8000;
+            if (mode_i == 1u) {
+                droop = (v48 - 0x326) * otp_s32(0x1A0u + off4) * 2 + 0x8000;
+            } else if (mode_i == 3u) {
+                off_i  += otp_s32(0x128u + off4);
+                gain_i += otp_s32(0x148u + off4) * 0x200;
+            }
+            const int32_t i_off = (p < 4u) ? otp_1c4 : otp_1c8;
+            const int32_t i_in  = raw_i + i_off - 0x6E;
+            comp_i = (droop * (((gain_i * i_in) >> 16) + off_i)) >> 15;
+            if (mode_i == 1u && v48 > 0x2D8 && comp_t > (int32_t)BCM_TEMP_PORT_KNEE) {
+                const int32_t hk = (((comp_t - (int32_t)BCM_TEMP_PORT_KNEE) * (v48 - 0x2D8)) >> 11) + 0x100;
+                comp_i = (comp_i * hk) >> 8;
+            }
+            comp_i = clamp_s32(comp_i, 0, 0xFFF);
+        }
+        ADC_COMP_I(p)    = (uint32_t)comp_i;
+        g_state.i_raw[p] = (uint16_t)comp_i;
+    }
+
+    /* Write packed per-port trim bytes matching 0x4a06 */
+    ADC_TRIM     = (uint32_t)(int32_t)g_port_trim_curr[0] |
+                   ((uint32_t)(int32_t)g_port_trim_curr[1] << 8u) |
+                   ((uint32_t)(int32_t)g_port_trim_curr[4] << 16u) |
+                   ((uint32_t)(uint8_t)g_port_trim_curr[5] << 24u);
+    OTP_TRIM_OUT = (uint32_t)(int32_t)g_port_trim_curr[2] |
+                   ((uint32_t)(int32_t)g_port_trim_curr[3] << 8u) |
+                   ((uint32_t)(int32_t)g_port_trim_curr[6] << 16u) |
+                   ((uint32_t)(uint8_t)g_port_trim_curr[7] << 24u);
 
     bcm_class_step(&g_state);
     bcm_telemetry_update(&g_state);
