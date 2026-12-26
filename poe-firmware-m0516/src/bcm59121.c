@@ -20,13 +20,28 @@ int16_t bcm59121_raw_temp_to_c(uint16_t raw_temp)
     return (int16_t)(120 - (num / 20));
 }
 
+static uint16_t bcm_fw_crc16_buypass(const uint8_t *payload_15872)
+{
+    uint16_t crc = 0x0000u;
+    for (uint32_t pos = 0u; pos < (BCM59121_FW_NUM_CHUNKS * BCM59121_FW_CHUNK_SIZE - 2u); pos++) {
+        uint8_t byte = (pos < BCM59121_FW_PAYLOAD_LEN && payload_15872 != nullptr)
+                       ? payload_15872[pos] : 0u;
+        crc ^= (uint16_t)((uint16_t)byte << 8u);
+        for (uint8_t b = 0u; b < 8u; b++) {
+            crc = (uint16_t)((crc & 0x8000u) ? (((uint16_t)(crc << 1u)) ^ 0x8005u)
+                                             : ((uint16_t)(crc << 1u)));
+        }
+    }
+    return crc;
+}
+
 size_t bcm59121_build_fw_chunk(uint8_t out_buf[68], uint16_t chunk_idx, const uint8_t *payload_15872)
 {
     /* Exact protocol from OEM M0516LDE1 FUN_00002448:
      *   chunk 0..255 : 0x70 0x80 <hi> <lo> <64 B> (68 B total)
-     *     bytes 0x0000..0x3DFF verbatim from 0x4B68..0x8967
+     *     bytes 0x0000..0x3DFF verbatim from embedded payload_15872
      *     bytes 0x3E00..0x3FFD zero-padded
-     *     bytes 0x3FFE..0x3FFF stamped 0x40 0x2C (CRC-16/BUYPASS BE)
+     *     bytes 0x3FFE..0x3FFF dynamic BE16 CRC-16/BUYPASS (= 0x402C for OEM blob)
      *   chunk 256    : 0x70 0x40 (2 B total — execute loaded RAM image) */
     if (chunk_idx >= BCM59121_FW_NUM_CHUNKS) {
         out_buf[0] = BCM59121_BOOT_CMD;
@@ -49,8 +64,9 @@ size_t bcm59121_build_fw_chunk(uint8_t out_buf[68], uint16_t chunk_idx, const ui
         }
     }
     if (chunk_idx == (BCM59121_FW_NUM_CHUNKS - 1u)) {
-        out_buf[4u + 62u] = BCM59121_FW_CRC_HI;
-        out_buf[4u + 63u] = BCM59121_FW_CRC_LO;
+        uint16_t crc = bcm_fw_crc16_buypass(payload_15872);
+        out_buf[4u + 62u] = (uint8_t)((crc >> 8u) & 0xFFu);
+        out_buf[4u + 63u] = (uint8_t)(crc & 0xFFu);
     }
     return 68u;
 }

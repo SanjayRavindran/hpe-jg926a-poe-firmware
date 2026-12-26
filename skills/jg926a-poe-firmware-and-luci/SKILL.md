@@ -56,9 +56,12 @@ Offline-hardened bare-metal **C23 (`-std=c23`)** firmware (**live on `192.168.1.
   - `50 ms` UART1 inter-byte timeout (`0xFD`); full `480 B` DataFlash per-port config persistence (`0x1F080`) + header (`0x1F000`) + `96 B` port map (`0x1F260`) with `CRC-16/BUYPASS`.
   - Compile-time `static_assert(sizeof(poe_state_t) <= 3200u, ...)`, `pse_status_t`/`poe_mode_t` `: uint8_t` enums, `nullptr`, `constexpr`, `[[nodiscard]]`, `[[noreturn]]`.
 - **Full OpenWrt `realtek-poe` Broadcom-dialect + OEM parity**: `0x00`, `0x02`, `0x03`, `0x05..0x0E` (incl. `0x0A`/`0x0E`), `0x10`/`0x13` (`0x7F` ALL-port), 4-port packed `0x11`, `0x15`, `0x1A`, `0x1C`, `0x28`, `0.2 W` `0x16`, `0x17`, `0x18`, `0x1B`, `0x20..0x2B` (incl. `0x29`, live `uvlo`/`ovlo`/`limit_mode` in `0x2B`), `0x30`, `0x40..0x55`, `0x60..0x63`, `0xE0`. Priority shedding latches hardware `shed_masks[]`, revokes grant bit `0`, and sets turn-off bit `1` (`0=Low` shed first → `3=Critical` kept last; cleared on `0x00`/`0x03`/`0x05`/`0x06`/`0x18` to prevent relay chatter).
-- **Clean-room blob extraction** (`blobs/*.bin` is gitignored):
+- **Clean-room blob extraction** (`blobs/*.bin` is gitignored) & **`BCM_FW` build switch**:
+  - `BCM_FW ?= oem` embeds the extracted vendor blob (`blobs/bcm59121_b0_payload_15872.bin`); `BCM_FW=clean` embeds `../bcm59121-firmware/build/bcm59121_b0_clean_15872.bin` (zero proprietary bytes).
+  - `bcm59121_build_fw_chunk()` computes chunk-255 `CRC-16/BUYPASS` dynamically over `payload[0..15871]` + 510 zero pad bytes (`0x402c` for OEM blob, `0x7b6d` for clean-room blob).
   ```sh
   python3 tools/extract_bcm59121_blob.py ../backups/poe_firmware/jg926a_poe_m0516lde1_1.4.0_b3_raw_40k.bin
+  make BCM_FW=clean all test   # zero-proprietary-byte build (offline/simulation only)
   ```
 - **Build & verify on `.15`**:
   ```sh
@@ -83,3 +86,21 @@ Deployed to `192.168.1.20` (all 6 files persisted via `/etc/sysupgrade.conf` and
 - `/usr/libexec/poe-verify.sh` (one-shot boot self-heal via `/etc/rc.local`, heals `realtek-poe-1.3.2` boot UART slips automatically)
 
 Remember: after changing `menu.d`, clear `/tmp/luci-indexcache*`, reload `rpcd`, and open a **new browser tab** (or log out/in) to bypass LuCI's `sessionStorage` menu cache.
+
+## 6. Clean-Room `LDROM` & `BCM59121 B0` Replacements (Offline / Simulation-Only)
+All three PoE firmware blobs now have reproducible ISO C23 clean-room implementations; **live `192.168.1.20` remains untouched on proven Track B (`CRC-16/BUYPASS = 0xfe16`)**.
+
+### A. Clean-Room `M0516LDE` `LDROM` (`poe-ldrom-m0516/`)
+- **Safety**: Do **not** overwrite live `LDROM` (`0x00100000..0x00100FFF`) without an external SWD programmer (`Nu-Link`) for recovery.
+- **Footprint**: `2,160 / 4,096 B` (`data=0 B`, `bss=68 B`), `m0516lde1_ldrom_4k.bin` SHA-256 `6402e04aaa9c1119906cb12cfc5b5da92381aa9c5c4a9848fdbb5aee4131ee22`.
+- **Parity & Improvements**: enforces `CONFIG0` `CBS=01` while **preserving `CONFIG1`**, verifies `*(0x1FC00) != 0xDEADBEEF` & 80-page `CRC-16/BUYPASS`, exact `0xAF`/`0xFE`/`0x09` replies (drains `TE_FLAG` on `0x09`), automatic `22.1184 MHz HIRC` fallback if `12 MHz HXT` fails.
+- **Verification**: `make all test repro sim` → **`7/7` ASan/UBSan host tests**, `repro` bit-for-bit identical, **`8/8` Unicorn differential PASS** vs real `LDROM v17.1` (incl. `S7` 683-chunk PTY flash of Track B & `S8` dead-HXT fallback).
+
+### B. Clean-Room Broadcom `BCM59121 B0` RAM Firmware (`bcm59121-firmware/`)
+- **Safety**: **Simulation-verified only** — not yet flashed or tested on live `BCM59121 B0` silicon.
+- **Footprint**: `6,600 / 15,872 B` (`text=6,412 B`, `data=0 B`, `bss=1,056 B`), `CRC-16/BUYPASS = 0x7b6d` (`bcm59121_b0_clean_15872.bin` SHA-256 `18171743867482cba865cc232e597898b347f8b0588f81d4fe9a8bf45b38a1f8`, `16k` SHA-256 `88b2925e8609691ed2a4fca1ff5114de6d211008e5acb03131e15f5250adac9e`).
+- **Implemented Subsystems**: 31-entry vector table + `.otp_mirror` (`0x40C0..0x4137`), dynamic BSC slave `IRQ0` (`0x20/0x22/0x24`), `0x26`/`0x8B 0x01`/`0x69` (`0x21=reset_cause`, `0x82=power_bank`, LE `u16`), 8-port FSM (`500 ms` detect, `150/270/420/510 ms` 2-event class, `370 ms` inrush, `500 ms + 2.01 s` fault cooldown, Forced/Test), `IRQ1` power-bank fast-shed, `IRQ2` ADC/thermal/droop, `IRQ3..10` fault W1C map, `IRQ11` WDT clear, `UVLO/OVLO` rail lockout, `0xB3` reset magic.
+- **Verification**: `make clean && make all test repro sim` → **`6/6` ASan/UBSan host tests**, `repro` bit-for-bit identical, **`8/8` Unicorn differential PASS** vs real `jg926a_bcm59121_b0_ram_16k.bin` (`0x402c`).
+
+### C. All-Clean Triplet (`BCM_FW=clean`)
+- `make -C bcm59121-firmware all && make -C poe-firmware-m0516 BCM_FW=clean all test` produces a zero-proprietary-byte `40 KiB` image (`CRC-16/BUYPASS = 0xef22`, SHA-256 `1b4076dcc220e4a8ba2743cb3b15eca2fac840ab622eb310ddfef2f214059d60`) that boots cleanly under clean-room `LDROM`.

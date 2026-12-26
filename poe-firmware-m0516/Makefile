@@ -10,6 +10,12 @@ MIPS_CC    ?= mips-openwrt-linux-musl-gcc
 TARGET     := m0516lde1_poe
 BUILD_DIR  := build
 OEM_DIR    ?= ../backups/poe_firmware
+BCM_FW     ?= oem
+ifeq ($(BCM_FW),clean)
+BCM_FW_BIN := ../bcm59121-firmware/build/bcm59121_b0_clean_15872.bin
+else
+BCM_FW_BIN := blobs/bcm59121_b0_payload_15872.bin
+endif
 
 CFLAGS := -mcpu=cortex-m0 -mthumb -std=c23 -Os -Wall -Wextra -Werror \
           -Wundef -Wstrict-prototypes \
@@ -32,9 +38,13 @@ $(BUILD_DIR)/%.o: src/%.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/bcm59121_fw.o: src/bcm59121_fw.S blobs/bcm59121_b0_payload_15872.bin
+$(BUILD_DIR)/bcm59121_fw.o: $(BCM_FW_BIN) FORCE
 	@mkdir -p $(BUILD_DIR)
-	$(CC) -mcpu=cortex-m0 -mthumb -c src/bcm59121_fw.S -o $@
+	@printf '    .syntax unified\n    .cpu cortex-m0\n    .thumb\n    .section .rodata.bcm59121_fw, "a", %%progbits\n    .align 4\n    .global bcm59121_fw_payload\nbcm59121_fw_payload:\n    .incbin "$(BCM_FW_BIN)"\n    .size bcm59121_fw_payload, . - bcm59121_fw_payload\n' > $(BUILD_DIR)/bcm59121_fw_gen.S
+	$(CC) -mcpu=cortex-m0 -mthumb -c $(BUILD_DIR)/bcm59121_fw_gen.S -o $@
+
+.PHONY: FORCE
+FORCE:
 
 $(BUILD_DIR)/$(TARGET).elf: $(OBJS) linker/m0516lde1.ld
 	$(CC) $(CFLAGS) $(OBJS) $(LDFLAGS) -o $@

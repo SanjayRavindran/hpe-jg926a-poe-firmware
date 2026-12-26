@@ -146,12 +146,25 @@ static void test_bcm59121_71b_139b_and_fw_loader(void)
     assert(bcm59121_class_limit_dw[4] == 162u);
     assert(bcm59121_mode_limit_dw[0] == 225u && bcm59121_mode_limit_dw[3] == 370u);
 
-    /* G2: 256 chunks x 64B (last stamped 0x40 0x2C) + exec 0x70 0x40 */
+    /* G2: 256 chunks x 64B (last stamped with dynamic BE16 CRC-16/BUYPASS) + exec 0x70 0x40 */
     memset(dummy_fw, 0xA5, sizeof(dummy_fw));
     assert(bcm59121_build_fw_chunk(fw_pkt, 0u, dummy_fw) == 68u);
     assert(fw_pkt[0] == 0x70u && fw_pkt[1] == 0x80u && fw_pkt[2] == 0x00u && fw_pkt[3] == 0x00u && fw_pkt[4] == 0xA5u);
     assert(bcm59121_build_fw_chunk(fw_pkt, 255u, dummy_fw) == 68u);
-    assert(fw_pkt[2] == 0x3Fu && fw_pkt[3] == 0xC0u && fw_pkt[66] == 0x40u && fw_pkt[67] == 0x2Cu);
+    {
+        uint16_t exp_crc = 0x0000u;
+        for (uint32_t pos = 0u; pos < (16384u - 2u); pos++) {
+            uint8_t byte = (pos < sizeof(dummy_fw)) ? dummy_fw[pos] : 0u;
+            exp_crc ^= (uint16_t)((uint16_t)byte << 8u);
+            for (uint8_t b = 0u; b < 8u; b++) {
+                exp_crc = (uint16_t)((exp_crc & 0x8000u) ? (((uint16_t)(exp_crc << 1u)) ^ 0x8005u)
+                                                         : ((uint16_t)(exp_crc << 1u)));
+            }
+        }
+        assert(fw_pkt[2] == 0x3Fu && fw_pkt[3] == 0xC0u &&
+               fw_pkt[66] == (uint8_t)(exp_crc >> 8u) &&
+               fw_pkt[67] == (uint8_t)(exp_crc & 0xFFu));
+    }
     assert(bcm59121_build_fw_chunk(fw_pkt, 256u, dummy_fw) == 2u);
     assert(fw_pkt[0] == 0x70u && fw_pkt[1] == 0x40u);
 

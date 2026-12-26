@@ -1,0 +1,211 @@
+/*
+ * Host-side C23 ASan/UBSan unit tests for clean-room BCM59121 B0 core.
+ */
+#include "bcm59121_core.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint8_t  g_fet_on[8];
+static uint8_t  g_fet_4p[8];
+static uint8_t  g_ilim[8];
+static uint8_t  g_bank = 0u;
+static uint8_t  g_reset_called = 0u;
+static uint8_t  g_det[8];
+static uint16_t g_cls_raw[8];
+
+static void stub_set_fet(uint8_t p, uint8_t on, uint8_t fp) { g_fet_on[p] = on; g_fet_4p[p] = fp; }
+static void stub_set_ilim(uint8_t p, uint8_t v)             { g_ilim[p] = v; }
+static void stub_hw_reset(void)                             { g_reset_called = 1u; }
+static uint8_t  stub_read_bank(void)                        { return g_bank; }
+static uint16_t stub_read_class(uint8_t p)                  { return g_cls_raw[p]; }
+static uint8_t  stub_read_det(uint8_t p)                    { return g_det[p]; }
+
+static const bcm_hal_ops_t k_stub_ops = {
+    .set_fet            = stub_set_fet,
+    .set_ilim           = stub_set_ilim,
+    .hw_reset           = stub_hw_reset,
+    .read_power_bank    = stub_read_bank,
+    .read_class_raw     = stub_read_class,
+    .read_detect_result = stub_read_det,
+};
+
+static uint16_t read_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8u));
+}
+
+static void reset_stubs(void)
+{
+    memset(g_fet_on, 0, sizeof(g_fet_on));
+    memset(g_fet_4p, 0, sizeof(g_fet_4p));
+    memset(g_ilim, 0, sizeof(g_ilim));
+    memset(g_det, BCM_DET_OPEN, sizeof(g_det));
+    memset(g_cls_raw, 0, sizeof(g_cls_raw));
+    g_bank = 0u;
+    g_reset_called = 0u;
+}
+
+static void tick_ms(bcm_state_t *st, uint32_t ms)
+{
+    for (uint32_t t = 0u; t < ms / 10u; ++t) {
+        bcm_systick_10ms(st);
+        bcm_fsm_step(st);
+    }
+}
+
+static void test_init_and_69_layout(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x0Fu, &k_stub_ops);
+    uint8_t tx[BCM_TELEM_LEN];
+    bcm_pack_telemetry_69(&st, tx);
+    assert(tx[0] == 0x69u);
+    assert(tx[0x21] == 0x0Fu); /* reset_cause */
+    assert(tx[0x82] == 0x00u); /* power_bank */
+    assert(read_le16(&tx[0x22 + 4]) == BCM_TEMP_PORT_REF);
+    printf("  [PASS] 1. Init defaults & 0x69 layout (0x21=rst, 0x82=bank, LE u16)\n");
+}
+
+static void test_live_26_decode_and_detect_class(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    uint8_t rx[BCM_CFG_LEN] = { 0 };
+    rx[0] = BCM_CFG_CMD;
+    rx[0x11] = 2u; /* global_limit_mode */
+    for (uint8_t p = 0u; p < 8u; ++p) {
+        const size_t off = 0x12u + (size_t)p * 5u;
+        rx[off + 0] = 0x59u; /* live JG926A byte */
+        rx[off + 1] = 0x9Bu;
+        rx[off + 2] = 0x4Du; /* 15.4 W */
+        rx[off + 3] = p;
+        rx[off + 4] = p;
+    }
+    rx[0x43] = 0xAAu;
+    rx[0x44] = 0x01u;
+    g_det[0] = BCM_DET_VALID_PD;
+    g_cls_raw[0] = 0x0700u; /* Class 4 */
+
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    assert(st.uvlo_thresh == 0x2AAu);
+    assert(st.ovlo_thresh == 0x375u);
+    assert(st.cfg[0].enable == 1u && st.cfg[0].class_en == 1u && st.cfg[0].limit_02w == 0x4Du);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_SEARCHING);
+
+    /* Run 500 ms detect + 510 ms 2-event Class 4 */
+    tick_ms(&st, 1100u);
+    assert(st.cb[0].detected_class == 4u);
+    assert((st.status[0].s[0] & 0xC0u) == 0xC0u); /* 2-event confirmed */
+    assert(st.cb[0].fsm_state == FSM_POWER_REQUEST);
+
+    /* Grant power via action_flags bit 0 */
+    rx[0x3A] = 0x01u;
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    assert(g_fet_on[0] == 1u);
+    tick_ms(&st, 400u); /* 370 ms inrush */
+    assert((st.status[0].s[3] & 7u) == BCM_ST_DELIVERING);
+    printf("  [PASS] 2. Live 59 9b 4d 0x26 decode, 2-event Class 4 & inrush->Delivering\n");
+}
+
+static void test_fault_irq_and_cooldown(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    uint8_t rx[BCM_CFG_LEN] = { 0 };
+    rx[0] = BCM_CFG_CMD;
+    rx[0x12] = 0x59u; rx[0x13] = 0x9Bu; rx[0x14] = 0x4Du;
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    st.cb[0].fsm_state = FSM_DELIVERING;
+    st.status[0].s[1] |= 0x08u;
+    g_fet_on[0] = 1u;
+
+    /* Short circuit bit 0 -> 0x8000 -> FET off -> 500 ms -> 2.01 s -> Searching */
+    bcm_handle_port_fault(&st, 0u, 0x01u);
+    bcm_fsm_step(&st);
+    assert(g_fet_on[0] == 0u);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_OTHERFAULT);
+    assert((st.port_events[0] & BCM_HEV_FAULT) != 0u);
+    tick_ms(&st, 500u);
+    assert(st.cb[0].fsm_state == FSM_FAULT_COOLDOWN2);
+    tick_ms(&st, 2050u);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_SEARCHING);
+    printf("  [PASS] 3. Fault IRQ map (0x01->short), 500 ms + 2.01 s cooldown recovery\n");
+}
+
+static void test_uvlo_ovlo_and_bank_shed(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    st.cfg[0].enable = 1u;
+    st.status[0].s[1] |= 0x08u;
+    st.v48_raw = 0x0250u; /* < 0x2AA UVLO */
+    bcm_check_rails(&st);
+    assert(((st.status[0].s[1] >> 4u) & 7u) == BCM_DET_RAIL_LOCK);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_OTHERFAULT);
+
+    /* Power bank fast-shed */
+    st.v48_raw = BCM_V48_DEFAULT;
+    st.global_flags = 0x08u;
+    st.shed_masks_hw[1] = 0x0004u; /* shed on bank 2 */
+    st.status[1].s[1] |= 0x08u;
+    st.cfg[1].enable = 1u;
+    g_bank = 2u;
+    bcm_check_power_bank(&st);
+    assert((st.status[1].s[1] & 0x08u) == 0u);
+    printf("  [PASS] 4. UVLO rail lockout & power-bank fast-shed\n");
+}
+
+static void test_telemetry_scaling_and_ilim(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    st.cfg[0].limit_type = 2u;
+    st.cfg[0].limit_02w  = 150u; /* 30.0 W -> 300 dW */
+    st.status[0].s[1] |= 0x08u;
+    st.v_raw[0] = 0x0330u; /* ~54 V */
+    st.i_raw[0] = 0x0800u;
+    st.t_raw[0] = 0x06E5u;
+    bcm_telemetry_update(&st);
+    assert(st.telem[0].voltage_raw == 0x0330u);
+    assert(st.telem[0].port_temp_raw == 0x06E5u);
+    assert(st.telem[0].current_ma > 0u);
+    assert(st.telem[0].power_dw > 0u);
+    assert(bcm_calc_port_limit_dw(&st, 0u) == 300u);
+    assert(bcm_calc_ilim_reg(&st, 0u) == 0xFFu); /* clamped */
+    printf("  [PASS] 5. Telemetry scaling (0xA920/0x1C21) & ILIM calculation\n");
+}
+
+static void test_reset_magic_b3(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    uint8_t rx[BCM_CFG_LEN] = { 0 };
+    rx[0] = BCM_CFG_CMD;
+    rx[0x42] = BCM_RESET_MAGIC;
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    assert(g_reset_called == 1u);
+    printf("  [PASS] 6. 0x26 offset 0x42 = 0xB3 hardware reset trigger\n");
+}
+
+int main(void)
+{
+    printf("=================================================================\n");
+    printf("CLEAN-ROOM C23 BCM59121 B0 HOST UNIT TESTS (ASan/UBSan)\n");
+    printf("=================================================================\n");
+    test_init_and_69_layout();
+    test_live_26_decode_and_detect_class();
+    test_fault_irq_and_cooldown();
+    test_uvlo_ovlo_and_bank_shed();
+    test_telemetry_scaling_and_ilim();
+    test_reset_magic_b3();
+    printf("ALL 6/6 BCM59121 B0 HOST UNIT TESTS PASSED\n");
+    return 0;
+}
