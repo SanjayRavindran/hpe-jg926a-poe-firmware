@@ -135,6 +135,88 @@ uint8_t bcm_rc_detect_eval(uint16_t v1, uint16_t v2, uint16_t v3, uint8_t global
     return BCM_DET_OPEN;
 }
 
+void bcm_rc_sample_feed(bcm_state_t *st, uint8_t port, uint16_t comp_v)
+{
+    if (st == nullptr || port >= BCM_PORTS) {
+        return;
+    }
+    bcm_rc_sampler_t *rc = &st->rc[port];
+    if (rc->state == 0u || rc->state > 4u) {
+        return;
+    }
+    if (comp_v >= 0x3FFu) {
+        rc->state = (rc->state > 2u) ? 7u : 10u;
+        return;
+    }
+    rc->cnt++;
+    rc->win_cnt++;
+    switch (rc->state) {
+    case 1u:
+        if (rc->cnt < 4u) {
+            rc->last_v = comp_v;
+        } else {
+            rc->state     = 2u;
+            rc->s1        = comp_v;
+            rc->doublings = 0u;
+            rc->win_lim   = 3u;
+            rc->win_cnt   = 1u;
+        }
+        break;
+    case 2u:
+        rc->s1 = (uint16_t)(rc->s1 + comp_v);
+        if (rc->win_cnt == rc->win_lim) {
+            rc->state   = 3u;
+            rc->s2      = 0u;
+            rc->win_cnt = 0u;
+        }
+        break;
+    case 3u:
+        rc->s2 = (uint16_t)(rc->s2 + comp_v);
+        if (rc->win_cnt == rc->win_lim) {
+            rc->state   = 4u;
+            rc->s3      = 0u;
+            rc->win_cnt = 0u;
+        }
+        break;
+    case 4u:
+        rc->s3 = (uint16_t)(rc->s3 + comp_v);
+        if (rc->win_cnt == rc->win_lim) {
+            const int32_t d1 = (int32_t)rc->s2 - (int32_t)rc->s1;
+            const int32_t d2 = (int32_t)rc->s3 - (int32_t)rc->s2;
+            if (d1 <= 0) {
+                rc->state = 10u;
+                rc->ratio = 0x400u;
+                return;
+            }
+            int32_t ratio = (d2 * 1024) / d1;
+            if (ratio < 0) ratio = 0;
+            if (ratio > 0xFFFF) ratio = 0xFFFF;
+            rc->ratio = (uint16_t)ratio;
+            if (ratio > 0x2FF) {
+                rc->doublings++;
+                if (rc->doublings < 3u) {
+                    rc->s1      = (uint16_t)(rc->s1 + rc->s2);
+                    rc->s2      = rc->s3;
+                    rc->state   = 3u;
+                    rc->win_cnt = rc->win_lim;
+                    rc->win_lim = (uint8_t)(rc->win_lim << 1u);
+                    return;
+                }
+                if (ratio > 0x3CC) {
+                    rc->state = 7u;
+                    return;
+                }
+                rc->state = 10u;
+            } else {
+                rc->state = 6u;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 void bcm_telemetry_update(bcm_state_t *st)
 {
     if (st == nullptr) {

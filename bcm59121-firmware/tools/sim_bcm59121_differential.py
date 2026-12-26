@@ -94,6 +94,7 @@ class BCM59121Emu:
         self.bsc_tx_out: list[int] = []
         self.bsc_stat = 0
         self.wdt_reset_hit = False
+        self.det_cmds: list[list[int]] = [[] for _ in range(8)]
         self.instr_count = 0
         self.min_sp = 0x0000FFFF
 
@@ -159,6 +160,8 @@ class BCM59121Emu:
             return
         if addr == 0x4000B008 and value == 3:
             self.wdt_reset_hit = True
+        if 0x40000000 <= addr < 0x40000020:
+            self.det_cmds[(addr - 0x40000000) >> 2].append(value)
         self.mmio[addr] = value
 
     def run_irq(self, vec: int, count: int = 80_000) -> int:
@@ -196,6 +199,11 @@ class BCM59121Emu:
             self.uc.emu_start(pc | 1, 0x00001000, count=count)
         except Exception:
             pass
+
+    def tick_10ms(self, n: int = 1, pump_each: int = 40_000) -> None:
+        for _ in range(n):
+            self.run_irq(self.systick_vec, count=40_000)
+            self.pump(pump_each)
 
     def bsc_write(self, data: bytes, pump_count: int = 120_000) -> int:
         start = self.instr_count
@@ -246,7 +254,7 @@ def main() -> int:
     clean_code_sz = len(CLEAN_RAW.read_bytes())
 
     print("=================================================================")
-    print("ROUND 2: 14-SCENARIO HEAD-TO-HEAD BCM59121 B0 BENCHMARK")
+    print("ROUND 3: 17-SCENARIO HEAD-TO-HEAD BCM59121 B0 BENCHMARK")
     print("  Stock Broadcom B0 (CRC=0x402c)  vs  Clean-Room C23 BCM59121 B0")
     print("=================================================================")
 
@@ -384,7 +392,8 @@ def main() -> int:
     eo11.bsc_write(bytes(rst)); ec11.bsc_write(bytes(rst))
     assert eo11.wdt_reset_hit and ec11.wdt_reset_hit
     assert eo11.mmio.get(0x4000B000) == ec11.mmio.get(0x4000B000) == 0x100
-    print("  S11 0x26 reset magic 0xB3 -> HW rst  : PASS (OEM == Clean)")
+    assert (ec11.mmio.get(0xE000E100, 0xFFF) & 0x800) == 0, "Clean did not mask IRQ11 before WDT reset!"
+    print("  S11 0x26 reset magic 0xB3 -> HW rst  : PASS (OEM == Clean, IRQ11 masked)")
 
     # S12: UVLO / OVLO rail cutoff
     for name, v48 in (("UVLO", 0x0250), ("OVLO", 0x03A0)):
@@ -411,8 +420,136 @@ def main() -> int:
     assert ec13z.mmio.get(0x4000C044) == 0x0310
     print("  S13 Hostile OTP busy / blank OTP     : PASS (Clean survives; Stock hangs!)")
 
-    # S14: Head-to-head Performance & Footprint Scorecard
-    print("\n--- S14 HEAD-TO-HEAD PERFORMANCE & FOOTPRINT SCORECARD ---")
+    # S14: Async 0x40000000 HW detection parity (Stock vs Clean + P01 Low-R + 500 ms abort)
+    t14: dict[str, bytes] = {}
+    for lbl, img in (("OEM", oem), ("Clean", clean)):
+        e14 = BCM59121Emu(img, reset_cause=0x0F, power_bank=0)
+        e14.boot()
+        e14.bsc_write(mk_live_cfg26(), pump_count=200_000)
+        # Stock waits ~500 ms in 0x70a9 before 0x6fe4 -> 0x6c02; Clean starts immediately
+        for _ in range(60):
+            if all(1 in e14.det_cmds[p] for p in range(8)):
+                break
+            e14.tick_10ms(1, pump_each=100_000)
+        for p in range(8):
+            assert 1 in e14.det_cmds[p], f"{lbl} p{p} never started HW detect (cmds={e14.det_cmds[p]})"
+        # Port 0: Open (0x10 -> 01 10 30 01); Port 1: Low-R P01/lan23 (0x30 -> 01 30 30 01)
+        e14.mmio[0x40000000 + 0] = 0x10
+        e14.mmio[0x40000000 + 4] = 0x30
+        e14.mmio[0x40007000 + 0] = 0x40
+        e14.mmio[0x40007000 + 4] = 0x40
+        e14.run_irq(e14.irq3_vecs[0], count=20_000)
+        e14.run_irq(e14.irq3_vecs[1], count=20_000)
+        e14.pump(200_000)
+        e14.bsc_write(b"\x8b\x01")
+        t14[lbl], _ = e14.bsc_read(139)
+        # Advance 55 SysTicks (550 ms) with NO IRQ5 bit 6 on port 2 -> abort DET_PORT_CMD=2
+        e14.tick_10ms(55, pump_each=80_000)
+        assert 2 in e14.det_cmds[2], f"{lbl} p2 did not abort detect on 500 ms timeout (cmds={e14.det_cmds[2]})"
+    p0_o, p0_c = t14["OEM"][1:5], t14["Clean"][1:5]
+    p1_o, p1_c = t14["OEM"][5:9], t14["Clean"][5:9]
+    assert p0_o == p0_c == bytes([0x01, 0x10, 0x30, 0x01]), f"p0 mismatch: OEM={p0_o.hex()} Clean={p0_c.hex()}"
+    assert p1_o == p1_c == bytes([0x01, 0x30, 0x30, 0x01]), f"p1 mismatch: OEM={p1_o.hex()} Clean={p1_c.hex()}"
+    print(f"  S14 Async 0x40000000 HW detect       : PASS (P0={p0_c.hex(' ')}, P1={p1_c.hex(' ')}, timeout abort=2)")
+
+    # S15: Full end-to-end PoE+ Class-4 PD lifecycle (Detect -> 2-event Class 4 -> Grant -> Delivering 16x -> MPS Disc)
+    e15 = BCM59121Emu(clean, reset_cause=0x0F)
+    e15.boot()
+    c15 = mk_live_cfg26(poe_mode=2)
+    e15.bsc_write(c15, pump_count=200_000)
+    assert 1 in e15.det_cmds[0]
+    e15.mmio[0x40000000] = 0x40  # Valid PD
+    e15.mmio[0x40007000] = 0x40
+    e15.run_irq(e15.irq3_vecs[0], count=20_000)
+    e15.pump(120_000)
+    assert (e15.mmio.get(0x40001000, 0) & 1) == 1, "Class bank 0 pulse not started!"
+    # Feed Class-4 current (0x0700) on ADC_RAW_V(0) through 2-event classification
+    e15.mmio[0x4000C08C] = 0x0700
+    for _ in range(60):
+        e15.run_irq(e15.systick_vec, count=40_000)
+        e15.run_irq(e15.irq2_vec, count=80_000)
+        e15.pump(60_000)
+    e15.bsc_write(b"\x8b\x01")
+    t15_req, _ = e15.bsc_read(139)
+    assert (t15_req[4] & 7) == 6, f"Expected REQUESTING(6), got {t15_req[1:5].hex(' ')}"
+    assert (t15_req[1] & 0xF8) == 0xE0, f"Expected 2-event Class 4 (0xE0), got 0x{t15_req[1]:02x}"
+    assert (t15_req[0x83] & 0x08) == 0x08, "Missing BCM_HEV_CLASS_REQ event!"
+    # Grant power via action_flags[0] bit 0
+    c15g = bytearray(c15); c15g[0x3A] = 0x01
+    e15.bsc_write(bytes(c15g), pump_count=120_000)
+    assert (e15.mmio.get(0x40002000, 0) & 1) == 1, "Pass-FET not enabled on grant!"
+    # Ramp-Done (IRQ3 bit 4) with PG=1 (FET bit 8) -> 20 ms settle -> 16x boxcar
+    e15.mmio[0x40002000] = e15.mmio.get(0x40002000, 0) | 0x100
+    e15.mmio[0x40007000] = 0x10
+    e15.run_irq(e15.irq3_vecs[0], count=20_000)
+    e15.pump(100_000)
+    e15.tick_10ms(3, pump_each=60_000)
+    e15.mmio[0x4000C0FC] = 0x02  # port 0 mode_i=1
+    e15.mmio[0x4000C08C] = 0x0330  # ~54 V
+    e15.mmio[0x4000C0B0] = 0x0400  # load current
+    for _ in range(16):
+        e15.run_irq(e15.irq2_vec, count=80_000)
+    e15.bsc_write(b"\x8b\x01")
+    t15_del, _ = e15.bsc_read(139)
+    v_d, i_d, _, p_d = struct.unpack_from("<HHHH", t15_del, 0x22)
+    assert (t15_del[4] & 7) == 2 and v_d > 0 and i_d > 0 and p_d > 0, (
+        f"Delivering 16x failed: st={t15_del[1:5].hex(' ')} V={v_d} I={i_d} P={p_d}"
+    )
+    # MPS Disconnect (IRQ3 bit 2) -> FET off, DISC event latched & cleared on read
+    e15.mmio[0x40007000] = 0x04
+    e15.run_irq(e15.irq3_vecs[0], count=20_000)
+    e15.pump(100_000)
+    assert (e15.mmio.get(0x40002000, 1) & 1) == 0, "FET still on after MPS disc!"
+    e15.bsc_write(b"\x8b\x01")
+    t15_disc, _ = e15.bsc_read(139)
+    assert (t15_disc[4] & 7) == 1 and (t15_disc[0x83] & 0x02) == 0x02
+    e15.bsc_write(b"\x8b\x01")
+    t15_clr, _ = e15.bsc_read(139)
+    assert (t15_clr[0x83] & 0x02) == 0, "MPS_DISC event not cleared on read!"
+    print(f"  S15 E2E PoE+ Class-4 PD lifecycle    : PASS (V={v_d} I={i_d}mA P={p_d/10:.1f}W -> MPS disc)")
+
+    # S16: Overload 2.51 s fault cooldown & FET PG dropout protection
+    e16 = BCM59121Emu(clean, reset_cause=0x0F)
+    e16.boot()
+    c16 = mk_live_cfg26()
+    e16.bsc_write(c16, pump_count=200_000)
+    for p in (0, 1):
+        e16.mmio[0x40000000 + p * 4] = 0x40
+        e16.mmio[0x40007000 + p * 4] = 0x40
+        e16.run_irq(e16.irq3_vecs[p], count=20_000)
+    e16.pump(120_000)
+    e16.mmio[0x4000C08C] = 0x0700
+    e16.mmio[0x4000C090] = 0x0700
+    for _ in range(130):
+        e16.run_irq(e16.systick_vec, count=40_000)
+        e16.run_irq(e16.irq2_vec, count=80_000)
+        e16.pump(60_000)
+    c16g = bytearray(c16); c16g[0x3A] = 0x01; c16g[0x3B] = 0x01
+    e16.bsc_write(bytes(c16g), pump_count=120_000)
+    for p in (0, 1):
+        e16.mmio[0x40002000 + p * 4] = e16.mmio.get(0x40002000 + p * 4, 0) | 0x100
+        e16.mmio[0x40007000 + p * 4] = 0x10
+        e16.run_irq(e16.irq3_vecs[p], count=20_000)
+    e16.pump(120_000)
+    # Port 0: Overload (IRQ3 bit 3) -> FET off, retry_cnt=1, 2.51 s cooldown -> Searching & re-detect
+    n_det_before = len(e16.det_cmds[0])
+    e16.mmio[0x40007000] = 0x08
+    e16.run_irq(e16.irq3_vecs[0], count=20_000)
+    e16.pump(100_000)
+    assert (e16.mmio.get(0x40002000, 1) & 1) == 0
+    # Port 1: PG dropout (clear FET bit 8) -> immediate shutdown within 30 ms
+    e16.mmio[0x40002004] = e16.mmio.get(0x40002004, 0) & ~0x100
+    e16.tick_10ms(4, pump_each=60_000)
+    assert (e16.mmio.get(0x40002004, 1) & 1) == 0, "FET stayed on after PG dropout!"
+    e16.bsc_write(b"\x8b\x01")
+    t16_flt, _ = e16.bsc_read(139)
+    assert (t16_flt[4] & 7) == 5 and (t16_flt[8] & 7) == 5 and t16_flt[0x22 + 9] == 1
+    e16.tick_10ms(260, pump_each=60_000)
+    assert len(e16.det_cmds[0]) > n_det_before and e16.det_cmds[0][-1] == 1
+    print("  S16 Overload cooldown & PG dropout   : PASS (2.51 s recovery + PG shutoff)")
+
+    # S17: Head-to-head Performance & Footprint Scorecard
+    print("\n--- S17 HEAD-TO-HEAD PERFORMANCE & FOOTPRINT SCORECARD ---")
     metrics: dict[str, dict[str, int]] = {}
     for lbl, img in (("OEM", oem), ("Clean", clean)):
         ep = BCM59121Emu(img, track_perf=True)
@@ -448,14 +585,16 @@ def main() -> int:
     print(f"  {'Boot instrs (note*)':<22} {metrics['OEM']['boot']:>12,} {metrics['Clean']['boot']:>12,} {metrics['Clean']['boot']-metrics['OEM']['boot']:>+14,}")
     print("  (*note: boot runs into infinite superloop until step cap)")
 
-    assert clean_code_sz <= 15872
-    assert metrics["Clean"]["irq2"] <= metrics["OEM"]["irq2"], "Clean IRQ2 slower than OEM!"
+    assert clean_code_sz < 15872
+    assert metrics["Clean"]["irq0_wr"] < metrics["OEM"]["irq0_wr"], "Clean IRQ0 wr slower than OEM!"
+    assert metrics["Clean"]["irq0_rd"] < metrics["OEM"]["irq0_rd"], "Clean IRQ0 rd slower than OEM!"
+    assert metrics["Clean"]["irq2"] < metrics["OEM"]["irq2"], "Clean IRQ2 slower than OEM!"
     assert metrics["Clean"]["irq3"] <= metrics["OEM"]["irq3"], "Clean IRQ3 slower than OEM!"
     assert metrics["Clean"]["irq11"] <= metrics["OEM"]["irq11"], "Clean IRQ11 slower than OEM!"
-    assert metrics["Clean"]["stack"] <= metrics["OEM"]["stack"] + 128
+    assert metrics["Clean"]["stack"] <= 320, f"Clean peak stack too high: {metrics['Clean']['stack']} B"
 
     print("\n=================================================================")
-    print("ALL 14/14 ROUND-2 BCM59121 B0 DIFFERENTIAL & PERF TESTS PASSED")
+    print("ALL 17/17 ROUND-3 BCM59121 B0 DIFFERENTIAL & PERF TESTS PASSED")
     print("=================================================================")
     return 0
 

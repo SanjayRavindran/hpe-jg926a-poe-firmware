@@ -105,8 +105,10 @@ static void hw_set_pbank_masks(const uint16_t shed_hw[BCM_PORTS])
 
 static void hw_reset(void)
 {
-    WDT_CTRL = 0x100u;
-    WDT_TRIG = 3u;
+    /* Mask IRQ11 so IRQ11_WDT_Handler cannot swallow the SP805 timeout #2 reset pulse */
+    NVIC_ICER = (1u << 11u);
+    WDT_CTRL  = 0x100u;
+    WDT_TRIG  = 3u;
 }
 
 static uint8_t hw_read_power_bank(void)
@@ -143,14 +145,37 @@ static uint16_t hw_read_class_raw(uint8_t port)
     return (uint16_t)(ADC_RAW_V(port) & 0xFFFFu);
 }
 
-static uint8_t hw_read_detect_result(uint8_t port)
+static void hw_start_detect(uint8_t port)
 {
     DET_PORT_CMD(port) = 1u;
-    const uint16_t v1 = (uint16_t)(DET_RAW_SAMPLE & 0x3FFu);
+}
+
+static void hw_abort_detect(uint8_t port)
+{
     DET_PORT_CMD(port) = 2u;
-    const uint16_t v2 = (uint16_t)(DET_RAW_SAMPLE & 0x3FFu);
-    const uint16_t v3 = (uint16_t)((DET_PORT_CMD(port) >> 4u) & 0x3FFu);
-    return bcm_rc_detect_eval(v1, v2, v3, g_state.global_flags);
+}
+
+static void hw_init_port_idle(uint8_t port)
+{
+    PIRQ_PORT_STAT(port) = 0xFFu;
+    FET_PORT_CTRL(port)  = 0x60u; /* 0x40 | 0x20 (0x6f96(p,0)) */
+    uint32_t il = ILIM_PORT_CTRL(port);
+    il = (il & 0xFFFF004Bu) | 0x0000D404u; /* ILIM=0xD4, clr bit7/5/4, set bit2 */
+    ILIM_PORT_CTRL(port) = il;
+}
+
+static uint8_t hw_read_fet_pg(uint8_t port)
+{
+    return (uint8_t)((FET_PORT_CTRL(port) & 0x1FFu) >> 8u);
+}
+
+static uint8_t hw_read_detect_result(uint8_t port)
+{
+    /* Exact 0x6b54 + 0x6726: read async HW detect code from (DET_PORT_CMD & 0xFF) >> 4 */
+    const uint8_t hw_det = (uint8_t)((DET_PORT_CMD(port) & 0xFFu) >> 4u);
+    (void)DET_RAW_SAMPLE;
+    DET_MUX_CTRL = ((DET_MUX_CTRL & 0xFFFFFFE0u) | (((uint32_t)(port & 7u)) << 2u)) | 3u;
+    return hw_det;
 }
 
 static const bcm_hal_ops_t k_hw_ops = {
@@ -161,6 +186,10 @@ static const bcm_hal_ops_t k_hw_ops = {
     .set_pbank_masks     = hw_set_pbank_masks,
     .set_pbank_mode      = hw_set_pbank_mode,
     .hw_reset            = hw_reset,
+    .start_detect        = hw_start_detect,
+    .abort_detect        = hw_abort_detect,
+    .init_port_idle      = hw_init_port_idle,
+    .read_fet_pg         = hw_read_fet_pg,
     .read_power_bank     = hw_read_power_bank,
     .read_global_disable = hw_read_global_disable,
     .read_v_raw          = hw_read_v_raw,
@@ -431,6 +460,9 @@ void IRQ2_ADC_Handler(void)
         }
         ADC_COMP_V(p)    = (uint32_t)comp_v;
         g_state.v_raw[p] = (uint16_t)comp_v;
+        if ((u & 1u) != 0u) {
+            bcm_rc_sample_feed(&g_state, p, (uint16_t)comp_v);
+        }
 
         /* Preserve base trim byte */
         g_port_trim_curr[p] = g_port_trim_base[p];

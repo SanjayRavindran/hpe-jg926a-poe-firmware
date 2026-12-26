@@ -56,6 +56,8 @@ enum bcm_fsm_state : uint8_t {
 constexpr uint16_t BCM_EV_TRIG        = 0x0001u;
 constexpr uint16_t BCM_EV_CLASS_DONE  = 0x0002u;
 constexpr uint16_t BCM_EV_RAMP_DONE   = 0x0004u;
+constexpr uint16_t BCM_EV_DET_TO      = 0x0008u; /* 500 ms hardware detect timeout */
+constexpr uint16_t BCM_EV_DELIV_TICK  = 0x0010u; /* 20 ms delivering supervision tick */
 constexpr uint16_t BCM_EV_THERMAL     = 0x0100u;
 constexpr uint16_t BCM_EV_INRUSH_TO   = 0x0200u;
 constexpr uint16_t BCM_EV_MPS_DISC    = 0x0800u;
@@ -145,6 +147,19 @@ typedef struct {
 } bcm_class_bank_t;
 
 typedef struct {
+    uint8_t  state;       /* 0=idle, 1=init(4), 2=win1, 3=win2, 4=win3, 6=valid, 7=high_cap, 10=open */
+    uint8_t  doublings;
+    uint8_t  cnt;
+    uint8_t  win_cnt;
+    uint8_t  win_lim;
+    uint16_t s1;
+    uint16_t s2;
+    uint16_t s3;
+    uint16_t last_v;
+    uint16_t ratio;
+} bcm_rc_sampler_t;
+
+typedef struct {
     void (*set_fet)(uint8_t port, uint8_t on, uint8_t four_pair);
     void (*set_ilim)(uint8_t port, uint8_t ilim_reg);
     void (*set_disc_mode)(uint8_t port, uint8_t mode);
@@ -152,6 +167,10 @@ typedef struct {
     void (*set_pbank_masks)(const uint16_t shed_hw[BCM_PORTS]);
     void (*set_pbank_mode)(uint8_t sw_mode, uint8_t bank);
     void (*hw_reset)(void);
+    void (*start_detect)(uint8_t port);
+    void (*abort_detect)(uint8_t port);
+    void (*init_port_idle)(uint8_t port);
+    uint8_t (*read_fet_pg)(uint8_t port);
     uint8_t (*read_power_bank)(void);
     uint8_t (*read_global_disable)(void);
     uint16_t (*read_v_raw)(uint8_t port);
@@ -182,6 +201,7 @@ typedef struct {
     bcm_port_telem_t  telem[BCM_PORTS];
     bcm_avg_t         avg[BCM_PORTS];
     bcm_port_cb_t     cb[BCM_PORTS];
+    bcm_rc_sampler_t  rc[BCM_PORTS];
     bcm_class_bank_t  cbank[2];
     uint8_t           port_events[BCM_PORTS];
     const bcm_hal_ops_t *ops;
@@ -195,6 +215,8 @@ typedef struct {
 [[nodiscard]] uint8_t  bcm_classify_current(uint16_t raw_i);
 [[nodiscard]] uint8_t  bcm_rc_detect_eval(uint16_t v1, uint16_t v2, uint16_t v3,
                                           uint8_t global_flags);
+void bcm_rc_sample_feed(bcm_state_t *st, uint8_t port, uint16_t comp_v);
+[[nodiscard]] uint8_t  bcm_eval_hw_detect(bcm_state_t *st, uint8_t port, uint8_t hw_det);
 void bcm_telemetry_update(bcm_state_t *st);
 
 /* FSM & protocol helpers (src/bcm59121_fsm.c) */

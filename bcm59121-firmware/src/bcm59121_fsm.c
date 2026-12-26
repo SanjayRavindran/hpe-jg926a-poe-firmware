@@ -118,13 +118,85 @@ void bcm_chip_init(bcm_state_t *st, uint8_t reset_cause, const bcm_hal_ops_t *op
     }
 }
 
+static void enter_searching(bcm_state_t *st, uint8_t port)
+{
+    if (st->ops != nullptr && st->ops->init_port_idle != nullptr) {
+        st->ops->init_port_idle(port);
+    } else {
+        fet_ctrl(st, port, 0u, 0u);
+    }
+    st->status[port].s[1] &= (uint8_t)~0x0Cu;
+    st->status[port].s[0] = (uint8_t)((st->status[port].s[0] & 0xC0u) | 0x01u);
+    st->status[port].s[2] = (uint8_t)((st->status[port].s[2] & 0xF0u) | 0x30u);
+    set_pse_status(st, port, BCM_ST_SEARCHING);
+    st->avg[port].avg_mode = 0u;
+    st->avg[port].avg_cnt  = 0u;
+    st->avg[port].v_acc    = 0u;
+    st->avg[port].i_acc    = 0u;
+    st->telem[port].voltage_raw = 0u;
+    st->telem[port].current_ma  = 0u;
+    st->telem[port].power_dw    = 0u;
+    st->cb[port].fsm_state = FSM_SEARCHING;
+    st->cb[port].pending   = 1u;
+}
+
+static void start_hw_detect(bcm_state_t *st, uint8_t port)
+{
+    zero_mem(&st->rc[port], sizeof(st->rc[port]));
+    st->rc[port].state = 1u;
+    st->rc[port].ratio = 0x400u;
+    if (st->ops != nullptr && st->ops->start_detect != nullptr) {
+        st->ops->start_detect(port);
+    }
+    st->cb[port].fsm_state = FSM_DETECT_SAMPLE;
+    arm_timer(&st->cb[port], 1u, 50u, BCM_EV_DET_TO);
+}
+
+uint8_t bcm_eval_hw_detect(bcm_state_t *st, uint8_t port, uint8_t hw_det)
+{
+    if (st == nullptr || port >= BCM_PORTS) {
+        return 0u;
+    }
+    const uint8_t det_cfg = st->cfg[port].detect;
+    uint8_t valid = 0u;
+    uint8_t code  = hw_det;
+
+    if (det_cfg == 6u && hw_det != 1u && hw_det != 3u && hw_det != 9u) {
+        code  = BCM_DET_VALID_PD;
+        valid = 1u;
+        st->status[port].s[0] |= 0xC0u;
+    } else if (hw_det == BCM_DET_VALID_PD && (det_cfg >> 1u) != 0u) {
+        code  = BCM_DET_VALID_PD;
+        valid = 1u;
+        st->status[port].s[0] = (uint8_t)((st->status[port].s[0] & 0x3Fu) | 0x40u);
+    } else if (hw_det == 0x0Fu) {
+        if ((det_cfg == 4u || det_cfg == 5u) && st->rc[port].state == 6u) {
+            code  = BCM_DET_VALID_PD;
+            valid = 1u;
+            st->status[port].s[0] |= 0xC0u;
+        } else if (st->rc[port].state == 7u) {
+            code = BCM_DET_HIGH_CAP;
+        } else if (st->rc[port].state == 10u) {
+            code = BCM_DET_OPEN;
+        } else {
+            code = BCM_DET_FAULT;
+        }
+    }
+
+    set_det_res(st, port, code & 7u);
+    if (valid == 0u) {
+        st->status[port].s[0] = (uint8_t)((st->status[port].s[0] & 0xF8u) | 0x01u);
+    }
+    return valid;
+}
+
 void bcm_soft_reset_port(bcm_state_t *st, uint8_t port)
 {
     if (st == nullptr || port >= BCM_PORTS) {
         return;
     }
     fet_ctrl(st, port, 0u, 0u);
-    st->status[port].s[0] &= 0x00u;
+    st->status[port].s[0] = 0x00u;
     st->status[port].s[1] &= 0x80u;
     st->cb[port].timer1 = 0u;
     st->cb[port].timer2 = 0u;
@@ -135,19 +207,21 @@ void bcm_soft_reset_port(bcm_state_t *st, uint8_t port)
     st->telem[port].voltage_raw = 0u;
     st->telem[port].current_ma  = 0u;
     st->telem[port].power_dw    = 0u;
-    st->avg[port].avg_cnt = 0u;
-    st->avg[port].v_acc   = 0u;
-    st->avg[port].i_acc   = 0u;
+    st->avg[port].avg_mode = 0u;
+    st->avg[port].avg_cnt  = 0u;
+    st->avg[port].v_acc    = 0u;
+    st->avg[port].i_acc    = 0u;
+    zero_mem(&st->rc[port], sizeof(st->rc[port]));
     if (st->cfg[port].enable == 0u) {
+        st->status[port].s[2] &= 0xF0u;
         st->cb[port].fsm_state = FSM_DISABLED;
         set_pse_status(st, port, BCM_ST_DISABLED);
     } else if (st->cfg[port].enable >= 2u) {
         st->cb[port].fsm_state = FSM_FORCED_TEST;
         set_pse_status(st, port, BCM_ST_TEST);
     } else {
-        st->cb[port].fsm_state = FSM_SEARCHING;
-        set_pse_status(st, port, BCM_ST_SEARCHING);
-        st->cb[port].pending = 1u;
+        enter_searching(st, port);
+        arm_timer(&st->cb[port], 1u, 50u, BCM_EV_TRIG);
     }
 }
 
@@ -226,11 +300,12 @@ void bcm_apply_config_26(bcm_state_t *st, const uint8_t *rx, size_t len)
                 set_pse_status(st, p, BCM_ST_TEST);
                 arm_timer(&st->cb[p], 2u, 50u, 0x0020u);
             } else if (prev_en == 0u) {
-                st->cb[p].fsm_state = FSM_SEARCHING;
-                set_pse_status(st, p, BCM_ST_SEARCHING);
+                enter_searching(st, p);
                 set_det_res(st, p, BCM_DET_OPEN);
-                arm_timer(&st->cb[p], 1u, 50u, BCM_EV_TRIG);
-                st->cb[p].pending = 1u;
+                if (st->ops != nullptr && st->ops->set_disc_mode != nullptr) {
+                    st->ops->set_disc_mode(p, st->cfg[p].poe_mode);
+                }
+                start_hw_detect(st, p);
             }
         }
 
@@ -542,11 +617,9 @@ void bcm_fsm_step(bcm_state_t *st)
             continue;
         }
         if ((ev & BCM_EV_MPS_DISC) != 0u && cb->fsm_state == FSM_DELIVERING) {
-            fet_ctrl(st, p, 0u, 0u);
+            enter_searching(st, p);
             set_det_res(st, p, BCM_DET_OPEN);
-            set_pse_status(st, p, BCM_ST_SEARCHING);
             st->port_events[p] |= BCM_HEV_DISC;
-            cb->fsm_state = FSM_SEARCHING;
             arm_timer(cb, 1u, 50u, BCM_EV_TRIG);
             continue;
         }
@@ -556,10 +629,16 @@ void bcm_fsm_step(bcm_state_t *st)
             break;
         case FSM_SEARCHING: {
             if ((ev & BCM_EV_TRIG) != 0u) {
-                const uint8_t det = (st->ops != nullptr && st->ops->read_detect_result != nullptr)
-                                    ? st->ops->read_detect_result(p) : BCM_DET_OPEN;
-                set_det_res(st, p, det);
-                if (det == BCM_DET_VALID_PD) {
+                start_hw_detect(st, p);
+            }
+            break;
+        }
+        case FSM_DETECT_SAMPLE: {
+            if ((ev & BCM_EV_TRIG) != 0u) {
+                cb->timer1 = 0u;
+                const uint8_t hw_det = (st->ops != nullptr && st->ops->read_detect_result != nullptr)
+                                       ? st->ops->read_detect_result(p) : BCM_DET_OPEN;
+                if (bcm_eval_hw_detect(st, p, hw_det) != 0u) {
                     if (st->cfg[p].class_en != 0u) {
                         const uint8_t b = (uint8_t)(p >> 2u);
                         st->cbank[b].pending_mask |= (uint8_t)(1u << (p & 3u));
@@ -570,8 +649,20 @@ void bcm_fsm_step(bcm_state_t *st)
                         set_pse_status(st, p, BCM_ST_REQUESTING);
                     }
                 } else {
-                    arm_timer(cb, 1u, 50u, BCM_EV_TRIG); /* 500 ms re-detect */
+                    cb->fsm_state = FSM_SEARCHING;
+                    set_pse_status(st, p, BCM_ST_SEARCHING);
+                    arm_timer(cb, 1u, 50u, BCM_EV_TRIG); /* 500 ms backoff */
                 }
+            } else if ((ev & BCM_EV_DET_TO) != 0u) {
+                /* Exact 0x6b98 500 ms detect timeout abort */
+                if (st->ops != nullptr && st->ops->abort_detect != nullptr) {
+                    st->ops->abort_detect(p);
+                }
+                st->status[p].s[0] &= 0x3Fu;
+                st->status[p].s[1] &= 0xFCu;
+                cb->fsm_state = FSM_SEARCHING;
+                set_pse_status(st, p, BCM_ST_SEARCHING);
+                arm_timer(cb, 1u, 50u, BCM_EV_TRIG);
             }
             break;
         }
@@ -591,8 +682,25 @@ void bcm_fsm_step(bcm_state_t *st)
         }
         case FSM_INRUSH: {
             if ((ev & BCM_EV_RAMP_DONE) != 0u) {
+                if (st->ops != nullptr && st->ops->read_fet_pg != nullptr &&
+                    st->ops->read_fet_pg(p) == 0u) {
+                    fet_ctrl(st, p, 0u, 0u);
+                    cb->fsm_state = FSM_FAULT_COOLDOWN1;
+                    set_pse_status(st, p, BCM_ST_OTHERFAULT);
+                    st->port_events[p] |= BCM_HEV_FAULT;
+                    arm_timer(cb, 2u, 50u, 0x0020u);
+                    break;
+                }
+                st->status[p].s[0] = (uint8_t)((st->status[p].s[0] & 0xF8u) | 0x02u);
+                st->status[p].s[1] |= 0x0Cu;
+                st->status[p].s[2] = (uint8_t)((st->status[p].s[2] & 0xFCu) | 0x01u);
+                st->avg[p].avg_mode = 0u;
+                st->avg[p].avg_cnt  = 0u;
+                st->avg[p].v_acc    = 0u;
+                st->avg[p].i_acc    = 0u;
                 cb->fsm_state = FSM_DELIVERING;
                 set_pse_status(st, p, BCM_ST_DELIVERING);
+                arm_timer(cb, 2u, 2u, BCM_EV_DELIV_TICK); /* 20 ms settle -> 16x boxcar */
             } else if ((ev & BCM_EV_INRUSH_TO) != 0u) {
                 fet_ctrl(st, p, 0u, 0u);
                 cb->fsm_state = FSM_FAULT_COOLDOWN1;
@@ -603,10 +711,21 @@ void bcm_fsm_step(bcm_state_t *st)
             break;
         }
         case FSM_DELIVERING:
+            st->avg[p].avg_mode = 1u; /* Enable 16x boxcar matching 0x5902 */
+            if (st->ops != nullptr && st->ops->read_fet_pg != nullptr &&
+                st->ops->read_fet_pg(p) == 0u) {
+                fet_ctrl(st, p, 0u, 0u);
+                cb->fsm_state = FSM_FAULT_COOLDOWN1;
+                set_pse_status(st, p, BCM_ST_OTHERFAULT);
+                st->port_events[p] |= BCM_HEV_FAULT;
+                arm_timer(cb, 2u, 50u, 0x0020u);
+                break;
+            }
             cb->ilim_reg = bcm_calc_ilim_reg(st, p);
             if (st->ops != nullptr && st->ops->set_ilim != nullptr) {
                 st->ops->set_ilim(p, cb->ilim_reg);
             }
+            arm_timer(cb, 2u, 2u, BCM_EV_DELIV_TICK);
             break;
         case FSM_FAULT_COOLDOWN1:
             if ((ev & 0x0020u) != 0u) {
@@ -621,9 +740,8 @@ void bcm_fsm_step(bcm_state_t *st)
                     cb->fsm_state = FSM_DISABLED;
                     set_pse_status(st, p, BCM_ST_DISABLED);
                 } else {
-                    cb->fsm_state = FSM_SEARCHING;
-                    set_pse_status(st, p, BCM_ST_SEARCHING);
-                    arm_timer(cb, 1u, 50u, BCM_EV_TRIG);
+                    enter_searching(st, p);
+                    start_hw_detect(st, p);
                 }
             }
             break;

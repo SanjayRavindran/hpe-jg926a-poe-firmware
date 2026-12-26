@@ -5,8 +5,9 @@
  *   dry-run <image.bin>
  *   probe   [--port /dev/ttyS1] [--patch]
  *   diag    [--port /dev/ttyS1] [--burst 50]
- *   dump    --port <dev> --addr <hex> --len <bytes> --out <file>
- *   flash   <image.bin> --port <dev> --i-understand-this-erases-aprom
+ *   dump       --port <dev> --addr <hex> --len <bytes> --out <file>
+ *   reset-chip [--port /dev/ttyS1] --mask <hex>
+ *   flash      <image.bin> --port <dev> --i-understand-this-erases-aprom
  *           [--already-in-ldrom] [--verify-patch]
  *           [--chunk-delay-ms 100] [--step-scale-pct 100]
  *   b64dec  <outfile>
@@ -755,6 +756,78 @@ static int cmd_dump(int argc, char **argv)
     return 0;
 }
 
+static int cmd_reset_chip(int argc, char **argv)
+{
+    const char *port = "/dev/ttyS1";
+    uint32_t mask = 0u;
+    int have_mask = 0;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = argv[++i];
+        else if (strcmp(argv[i], "--mask") == 0 && i + 1 < argc) { mask = (uint32_t)strtoul(argv[++i], nullptr, 16); have_mask = 1; }
+        else { fprintf(stderr, "Unknown reset-chip arg: %s\n", argv[i]); return 1; }
+    }
+    if (!have_mask || mask == 0u || mask > 0xFFFFu) {
+        fprintf(stderr, "ERROR: reset-chip requires --mask <hex 0001..ffff>\n");
+        return 1;
+    }
+    int fd = open_serial_19200(port);
+    if (fd < 0) return 1;
+
+    uint8_t args[2] = { (uint8_t)((mask >> 8) & 0xFFu), (uint8_t)(mask & 0xFFu) };
+    uint8_t tx[12], rx[12];
+    uint8_t rel_before = 0u;
+    make_frame(tx, 0x63u, 0x00u, nullptr, 0);
+    int r = send_and_recv(fd, tx, rx, 2000u);
+    if (r != 1 || rx[0] != 0x63u || rx[2] != 0u) {
+        fprintf(stderr, "ERROR: pre-reset 0x63 failed (r=%d)\n", r);
+        close(fd);
+        return 1;
+    }
+    rel_before = rx[8];
+    printf("Pre-reset health: i2c_err=%u bcm_reload=%u chips=%u\n", rx[7], rel_before, rx[10]);
+
+    make_frame(tx, 0x50u, 0x01u, args, 2);
+    r = send_and_recv(fd, tx, rx, 2000u);
+    if (r != 1 || rx[0] != 0x50u) {
+        fprintf(stderr, "ERROR: 0x50 reset-chip reply failed (r=%d, rx0=0x%02x)\n", r, r == 1 ? rx[0] : 0);
+        close(fd);
+        return 1;
+    }
+    print_hex("0x50 reply", rx, 12);
+    printf("Polling 0x63 up to 22 s for non-blocking 256-chunk BCM59121 RAM reload...\n");
+
+    uint8_t seq = 2u;
+    int reloaded = 0;
+    for (int sec = 1; sec <= 22; sec++) {
+        msleep(1000u);
+        make_frame(tx, 0x63u, seq++, nullptr, 0);
+        r = send_and_recv(fd, tx, rx, 2000u);
+        if (r != 1 || rx[0] != 0x63u || rx[2] != 0u) {
+            fprintf(stderr, "ERROR: post-reset 0x63 failed at %ds (r=%d)\n", sec, r);
+            close(fd);
+            return 1;
+        }
+        if (rx[8] > rel_before) {
+            uint32_t up = ((uint32_t)rx[3] << 24) | ((uint32_t)rx[4] << 16) |
+                          ((uint32_t)rx[5] << 8)  |  (uint32_t)rx[6];
+            print_hex("Post-reset 0x63", rx, 12);
+            printf("RELOAD CONFIRMED at %ds: uptime=%u ms i2c_err=%u bcm_reload=%u->%u chips=%u\n",
+                   sec, up, rx[7], rel_before, rx[8], rx[10]);
+            reloaded = 1;
+            break;
+        }
+    }
+    if (!reloaded) {
+        uint32_t up = ((uint32_t)rx[3] << 24) | ((uint32_t)rx[4] << 16) |
+                      ((uint32_t)rx[5] << 8)  |  (uint32_t)rx[6];
+        print_hex("Timeout 0x63", rx, 12);
+        printf("Post-reset timeout (22s): uptime=%u ms i2c_err=%u bcm_reload=%u->%u flags=0x%02x chips=%u\n",
+               up, rx[7], rel_before, rx[8], rx[9], rx[10]);
+    }
+    close(fd);
+    return (reloaded && rx[7] == 0u && rx[10] > 0u) ? 0 : 1;
+}
+
 static int cmd_flash(int argc, char **argv)
 {
     if (argc < 1) {
@@ -997,6 +1070,7 @@ int main(int argc, char **argv)
     if (strcmp(sub, "probe") == 0)                return cmd_probe(argc - 2, argv + 2);
     if (strcmp(sub, "diag") == 0)                 return cmd_diag(argc - 2, argv + 2);
     if (strcmp(sub, "dump") == 0)                 return cmd_dump(argc - 2, argv + 2);
+    if (strcmp(sub, "reset-chip") == 0)           return cmd_reset_chip(argc - 2, argv + 2);
     if (strcmp(sub, "flash") == 0)                return cmd_flash(argc - 2, argv + 2);
     if (strcmp(sub, "b64dec") == 0 && argc == 3)  return cmd_b64dec(argv[2]);
     fprintf(stderr, "Unknown or malformed command: %s\n", sub);

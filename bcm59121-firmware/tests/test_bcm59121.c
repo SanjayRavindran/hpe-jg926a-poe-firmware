@@ -13,12 +13,19 @@ static uint8_t  g_ilim[8];
 static uint8_t  g_bank = 0u;
 static uint8_t  g_reset_called = 0u;
 static uint8_t  g_det[8];
+static uint8_t  g_det_started[8];
+static uint8_t  g_det_aborted[8];
+static uint8_t  g_fet_pg[8];
 static uint16_t g_cls_raw[8];
 static uint8_t  g_gdis = 0u;
 
 static void stub_set_fet(uint8_t p, uint8_t on, uint8_t fp) { g_fet_on[p] = on; g_fet_4p[p] = fp; }
 static void stub_set_ilim(uint8_t p, uint8_t v)             { g_ilim[p] = v; }
 static void stub_hw_reset(void)                             { g_reset_called = 1u; }
+static void stub_start_det(uint8_t p)                       { g_det_started[p]++; }
+static void stub_abort_det(uint8_t p)                       { g_det_aborted[p]++; }
+static void stub_init_idle(uint8_t p)                       { g_fet_on[p] = 0u; g_fet_4p[p] = 0u; }
+static uint8_t  stub_read_fet_pg(uint8_t p)                 { return g_fet_pg[p]; }
 static uint8_t  stub_read_bank(void)                        { return g_bank; }
 static uint8_t  stub_read_gdis(void)                        { return g_gdis; }
 static uint16_t stub_read_class(uint8_t p)                  { return g_cls_raw[p]; }
@@ -28,6 +35,10 @@ static const bcm_hal_ops_t k_stub_ops = {
     .set_fet             = stub_set_fet,
     .set_ilim            = stub_set_ilim,
     .hw_reset            = stub_hw_reset,
+    .start_detect        = stub_start_det,
+    .abort_detect        = stub_abort_det,
+    .init_port_idle      = stub_init_idle,
+    .read_fet_pg         = stub_read_fet_pg,
     .read_power_bank     = stub_read_bank,
     .read_global_disable = stub_read_gdis,
     .read_class_raw      = stub_read_class,
@@ -45,6 +56,9 @@ static void reset_stubs(void)
     memset(g_fet_4p, 0, sizeof(g_fet_4p));
     memset(g_ilim, 0, sizeof(g_ilim));
     memset(g_det, BCM_DET_OPEN, sizeof(g_det));
+    memset(g_det_started, 0, sizeof(g_det_started));
+    memset(g_det_aborted, 0, sizeof(g_det_aborted));
+    memset(g_fet_pg, 1, sizeof(g_fet_pg));
     memset(g_cls_raw, 0, sizeof(g_cls_raw));
     g_bank = 0u;
     g_gdis = 0u;
@@ -99,20 +113,28 @@ static void test_live_26_decode_and_detect_class(void)
     assert(st.ovlo_thresh == 0x375u);
     assert(st.cfg[0].enable == 1u && st.cfg[0].class_en == 1u && st.cfg[0].limit_02w == 0x4Du);
     assert((st.status[0].s[3] & 7u) == BCM_ST_SEARCHING);
+    assert(st.status[0].s[2] == 0x30u);
+    assert(g_det_started[0] == 1u);
+    assert(st.cb[0].fsm_state == FSM_DETECT_SAMPLE);
 
-    /* Run 500 ms detect + 510 ms 2-event Class 4 */
-    tick_ms(&st, 1100u);
+    /* Fire async IRQ3 bit 6 (0x40) completion -> 2-event Class 4 */
+    bcm_handle_port_fault(&st, 0u, 0x40u);
+    bcm_fsm_step(&st);
+    tick_ms(&st, 600u);
     assert(st.cb[0].detected_class == 4u);
     assert((st.status[0].s[0] & 0xC0u) == 0xC0u); /* 2-event confirmed */
     assert(st.cb[0].fsm_state == FSM_POWER_REQUEST);
 
-    /* Grant power via action_flags bit 0 */
+    /* Grant power via action_flags bit 0 -> Ramp-Done (IRQ3 bit 4) -> 20 ms -> 16x boxcar */
     rx[0x3A] = 0x01u;
     bcm_apply_config_26(&st, rx, sizeof(rx));
     assert(g_fet_on[0] == 1u);
-    tick_ms(&st, 400u); /* 370 ms inrush */
+    bcm_handle_port_fault(&st, 0u, 0x10u);
+    bcm_fsm_step(&st);
     assert((st.status[0].s[3] & 7u) == BCM_ST_DELIVERING);
-    printf("  [PASS] 2. Live 59 9b 4d 0x26 decode, 2-event Class 4 & inrush->Delivering\n");
+    tick_ms(&st, 30u);
+    assert(st.avg[0].avg_mode == 1u);
+    printf("  [PASS] 2. Async detect, 2-event Class 4, ramp-done -> Delivering (16x boxcar)\n");
 }
 
 static void test_fault_irq_and_cooldown(void)
@@ -256,6 +278,92 @@ static void test_global_disable_and_4byte_clear(void)
     printf("  [PASS] 8. Global Disable pin enforcement & 4-byte 0x7a82 counter clear\n");
 }
 
+static void test_async_hw_detect_and_timeout_abort(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    uint8_t rx[BCM_CFG_LEN] = { 0 };
+    rx[0] = BCM_CFG_CMD;
+    rx[0x11] = 2u;
+    for (uint8_t p = 0u; p < 8u; ++p) {
+        const size_t off = 0x12u + (size_t)p * 5u;
+        rx[off + 0] = 0x59u; rx[off + 1] = 0x9Bu; rx[off + 2] = 0x4Du;
+        rx[off + 3] = p;     rx[off + 4] = p;
+    }
+    g_det[0] = BCM_DET_OPEN;  /* 1 -> 01 10 30 01 */
+    g_det[1] = BCM_DET_LOW_R; /* 3 -> 01 30 30 01 (matches live P01/lan23) */
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    assert(g_det_started[0] == 1u && g_det_started[1] == 1u && g_det_started[2] == 1u);
+
+    bcm_handle_port_fault(&st, 0u, 0x40u);
+    bcm_handle_port_fault(&st, 1u, 0x40u);
+    bcm_fsm_step(&st);
+    assert(st.status[0].s[0] == 0x01u && st.status[0].s[1] == 0x10u &&
+           st.status[0].s[2] == 0x30u && st.status[0].s[3] == 0x01u);
+    assert(st.status[1].s[0] == 0x01u && st.status[1].s[1] == 0x30u &&
+           st.status[1].s[2] == 0x30u && st.status[1].s[3] == 0x01u);
+
+    /* Port 2 gets NO 0x40 IRQ for 500 ms -> abort_detect(2) -> backoff -> retry */
+    tick_ms(&st, 500u);
+    assert(g_det_aborted[2] == 1u);
+    assert(st.cb[2].fsm_state == FSM_SEARCHING);
+    tick_ms(&st, 500u);
+    assert(g_det_started[2] == 2u);
+    printf("  [PASS] 9. Async 0x40000000 detect (Open/Low-R P01) & 500 ms abort/retry\n");
+}
+
+static void test_rc_sampler_and_fet_pg_dropout(void)
+{
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    st.cfg[0].detect = 4u; /* legacy RC enabled */
+
+    /* (a) Open saturation 0x3FF -> state 10 */
+    st.rc[0].state = 1u;
+    bcm_rc_sample_feed(&st, 0u, 0x3FFu);
+    assert(st.rc[0].state == 10u);
+    assert(bcm_eval_hw_detect(&st, 0u, 0x0Fu) == 0u);
+    assert(((st.status[0].s[1] >> 4u) & 7u) == BCM_DET_OPEN);
+
+    /* (b) Valid RC decay curve -> state 6 -> legacy PD code 4 */
+    memset(&st.rc[0], 0, sizeof(st.rc[0]));
+    st.rc[0].state = 1u;
+    const uint16_t valid_seq[12] = { 100u, 120u, 140u, 160u, 180u, 200u, 240u, 270u, 290u, 310u, 320u, 325u };
+    for (int i = 0; i < 12; ++i) {
+        bcm_rc_sample_feed(&st, 0u, valid_seq[i]);
+    }
+    assert(st.rc[0].state == 6u);
+    assert(bcm_eval_hw_detect(&st, 0u, 0x0Fu) == 1u);
+    assert(((st.status[0].s[1] >> 4u) & 7u) == BCM_DET_VALID_PD);
+
+    /* (c) High-cap saturation after win2 -> state 7 */
+    memset(&st.rc[0], 0, sizeof(st.rc[0]));
+    st.rc[0].state = 1u;
+    for (int i = 0; i < 7; ++i) {
+        bcm_rc_sample_feed(&st, 0u, (uint16_t)(100u + i * 20u));
+    }
+    bcm_rc_sample_feed(&st, 0u, 0x3FFu);
+    assert(st.rc[0].state == 7u);
+    assert(bcm_eval_hw_detect(&st, 0u, 0x0Fu) == 0u);
+    assert(((st.status[0].s[1] >> 4u) & 7u) == BCM_DET_HIGH_CAP);
+
+    /* (d) FET PG dropout while DELIVERING -> immediate FET off + cooldown */
+    st.cb[0].fsm_state = FSM_DELIVERING;
+    st.status[0].s[1] |= 0x08u;
+    st.status[0].s[3] = BCM_ST_DELIVERING;
+    g_fet_on[0] = 1u;
+    g_fet_pg[0] = 0u;
+    st.cb[0].timer2 = 2u;
+    st.cb[0].timer2_mask = BCM_EV_DELIV_TICK;
+    tick_ms(&st, 30u);
+    assert(g_fet_on[0] == 0u);
+    assert(st.cb[0].fsm_state == FSM_FAULT_COOLDOWN1);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_OTHERFAULT);
+    printf("  [PASS] 10. 0x71ea RC sampler (Open/Valid/HighCap) & FET PG dropout\n");
+}
+
 int main(void)
 {
     printf("=================================================================\n");
@@ -269,6 +377,8 @@ int main(void)
     test_reset_magic_b3();
     test_caseD5e_poe_plus_limits_and_16x_boxcar();
     test_global_disable_and_4byte_clear();
-    printf("ALL 8/8 BCM59121 B0 HOST UNIT TESTS PASSED\n");
+    test_async_hw_detect_and_timeout_abort();
+    test_rc_sampler_and_fet_pg_dropout();
+    printf("ALL 10/10 BCM59121 B0 HOST UNIT TESTS PASSED\n");
     return 0;
 }
