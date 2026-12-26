@@ -8,12 +8,12 @@
 MEMORY
 {
     RAMCODE (rx)  : ORIGIN = 0x00004000, LENGTH = 0x3E00
-    SRAM    (rwx) : ORIGIN = 0x00008000, LENGTH = 0x1000
+    SRAM    (rwx) : ORIGIN = 0x00008000, LENGTH = 0x09E8
 }
 
 ENTRY(Reset_Handler)
 
-_estack = 0x00008FC0;
+_estack = 0x000089E8;
 
 SECTIONS
 {

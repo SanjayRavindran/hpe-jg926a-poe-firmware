@@ -284,57 +284,54 @@ void SysTick_Handler(void)
 
 void IRQ0_BSC_Handler(void)
 {
+    /* Exact silicon parity with stock BCM59121 B0 0x47C2:
+     * - never pack 0x69 inside IRQ0 (packed by main loop after 0x26/0x8B)
+     * - keep AA set (tx_len = 0x98 = 152 B) throughout 139 B 0x69 reads */
     const uint32_t stat = BSC_STAT & 0xFFu;
     uint8_t con = 0xC5u;
     if ((stat & 7u) == 0u) {
         switch (stat) {
         case 0x60u:
-        case 0x68u:
-        case 0x70u:
-        case 0x78u:
-            g_bsc_rx_idx    = 0u;
             g_bsc_tx_active = 0u;
+            g_bsc_rx_idx    = 0u;
             break;
         case 0x80u:
-        case 0x88u:
-        case 0x90u:
-        case 0x98u:
             if (g_bsc_rx_idx < BCM_BSC_BUF_MAX) {
                 g_bsc_rx_buf[g_bsc_rx_idx++] = (uint8_t)(BSC_DATA & 0xFFu);
             }
             break;
         case 0xA0u:
-            if (g_bsc_rx_idx > 0u && g_bsc_tx_active == 0u) {
-                if (g_bsc_rx_buf[0] == BCM_CFG_CMD || g_bsc_rx_buf[0] == BCM_TRIG_CMD) {
-                    g_bsc_rx_flag = 1u;
-                }
+            if (g_bsc_tx_active == 0u && g_bsc_rx_idx > 0u) {
+                g_bsc_rx_flag = 1u;
             }
             g_bsc_rx_idx = 0u;
             break;
         case 0xA8u:
-        case 0xB0u:
+            g_bsc_tx_active = 1u;
+            g_bsc_tx_idx    = 0u;
+            g_bsc_tx_len    = (uint8_t)BCM_BSC_BUF_MAX;
+            [[fallthrough]];
         case 0xB8u:
-            if (g_bsc_tx_active == 0u) {
-                g_bsc_tx_active = 1u;
-                g_bsc_tx_idx    = 0u;
-                g_bsc_tx_len    = (uint8_t)BCM_TELEM_LEN;
-                bcm_pack_telemetry_69(&g_state, g_bsc_tx_buf);
-            }
             if (g_bsc_tx_idx < g_bsc_tx_len) {
                 BSC_DATA = g_bsc_tx_buf[g_bsc_tx_idx++];
+                if (g_bsc_tx_idx == g_bsc_tx_len) {
+                    g_bsc_tx_len = 0u;
+                }
             } else {
                 BSC_DATA = 0xFFu;
             }
-            if (g_bsc_tx_idx >= g_bsc_tx_len) {
+            if (g_bsc_tx_len == 0u) {
+                g_bsc_tx_idx = 0u;
                 con &= (uint8_t)~0x04u;
             }
             break;
         case 0xC0u:
         case 0xC8u:
+        case 0xD0u:
+            g_bsc_tx_len = 0u;
+            g_bsc_tx_idx = 0u;
+            break;
         default:
-            g_bsc_tx_active = 0u;
-            g_bsc_tx_idx    = 0u;
-            g_bsc_tx_len    = 0u;
             break;
         }
     }
@@ -496,10 +493,11 @@ int main(void)
     /* Initial 0x69 snapshot ready in TX buffer */
     bcm_pack_telemetry_69(&g_state, g_bsc_tx_buf);
 
-    /* Configure SysTick for 10 ms @ 8 MHz */
-    SYST_RVR = 80000u - 1u;
-    SYST_CVR = 0u;
-    SYST_CSR = 7u;
+    /* Configure SysTick for 10 ms @ 8 MHz (priority 0xC0 matching 0x544e.c) */
+    SYST_RVR  = 80000u - 1u;
+    SCB_SHPR3 = (SCB_SHPR3 & 0x00FFFFFFu) | 0xC0000000u;
+    SYST_CVR  = 0u;
+    SYST_CSR  = 7u;
 
     __asm__ volatile ("cpsie i");
 
@@ -510,8 +508,6 @@ int main(void)
                 bcm_apply_config_26(&g_state, g_bsc_rx_buf, BCM_CFG_LEN);
             }
             bcm_pack_telemetry_69(&g_state, g_bsc_tx_buf);
-            g_bsc_tx_len = (uint8_t)BCM_TELEM_LEN;
-            g_bsc_tx_idx = 0u;
         }
         bcm_fsm_step(&g_state);
     }

@@ -118,5 +118,6 @@ constexpr uint32_t SYS_BASE         = 0x4000F000u;
 #define NVIC_ISER         BCM_REG32(0xE000E100u)
 #define NVIC_ICER         BCM_REG32(0xE000E180u)
 #define NVIC_IPR0         BCM_REG32(0xE000E400u)
+#define SCB_SHPR3         BCM_REG32(0xE000ED20u)
 
 #endif /* BCM59121_HW_H */

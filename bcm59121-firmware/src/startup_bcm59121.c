@@ -16,7 +16,7 @@ extern int main(void);
 void Reset_Handler(void);
 void Default_Handler(void);
 
-void NMI_Handler(void)         __attribute__((weak, alias("Default_Handler")));
+void NMI_Handler(void)         __attribute__((weak, alias("IRQ1_PBank_Handler")));
 void HardFault_Handler(void)   __attribute__((weak, alias("Default_Handler")));
 void SVC_Handler(void)         __attribute__((weak, alias("Default_Handler")));
 void PendSV_Handler(void)      __attribute__((weak, alias("Default_Handler")));
