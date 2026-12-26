@@ -1,0 +1,17 @@
+{
+	"luci-app-poe": {
+		"description": "Grant access to Realtek PoE status and configuration",
+		"read": {
+			"ubus": {
+				"poe": [ "info", "debug" ]
+			},
+			"uci": [ "poe" ]
+		},
+		"write": {
+			"ubus": {
+				"poe": [ "manage", "reload" ]
+			},
+			"uci": [ "poe" ]
+		}
+	}
+}

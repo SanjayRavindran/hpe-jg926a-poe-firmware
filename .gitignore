@@ -1,0 +1,15 @@
+build/
+poe-firmware-m0516/build/
+poe-firmware-m0516/blobs/*.bin
+backups/
+*.bin
+*.elf
+*.o
+*.a
+*.pdf
+*.app
+*.tmp
+*.log
+__pycache__/
+*.pyc
+.venv/

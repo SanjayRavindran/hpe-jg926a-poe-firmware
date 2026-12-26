@@ -1,0 +1,31 @@
+{
+	"admin/network/poe": {
+		"title": "PoE",
+		"order": 25,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-poe" ],
+			"uci": { "poe": true }
+		}
+	},
+
+	"admin/network/poe/status": {
+		"title": "Status",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "poe/status"
+		}
+	},
+
+	"admin/network/poe/config": {
+		"title": "Configuration",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "poe/config"
+		}
+	}
+}
