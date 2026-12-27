@@ -35,7 +35,7 @@
 
 ---
 
-## 3. Captured Read-Only Validation Artifacts (`.15:/home/zero/rea-projects/jg926a/analysis/live_validation/`)
+## 3. Captured Read-Only Validation Artifacts (`<build-host>:<workspace>/analysis/live_validation/`)
 
 | File | Size | SHA-256 |
 |---|---:|---|

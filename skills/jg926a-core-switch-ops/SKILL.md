@@ -17,7 +17,7 @@ Runbook for operating, upgrading, recovering, and maintaining the production **H
 - **Power control**: Atorch GR2P-WS (`192.168.1.24`) via Home Assistant MCP (`home-assistant:gr2pws_switch`, `gr2pws_status`)
 - **Serial console**: Host `192.168.1.107` (`h61`, reached via `ssh zero@192.168.1.107` from `.15`), PL2303 (`067b:2303`) at `38400 8N1` via persistent tmux bridge `jg926a-serial` (`/usr/local/bin/jg926a_serial_bridge.py`, TCP `127.0.0.1:4001`, log `/tmp/jg926a_serial.log`).
   - USB stability fixes on `.107`: `usbcore.autosuspend=-1 usbcore.old_scheme_first=1` in `/etc/default/grub`, `/etc/udev/rules.d/99-usb-serial-stability.rules`, and remote reset helper `/usr/local/bin/usb-serial-reset`.
-- **Build & REA workspace on `.15`**: `/home/zero/rea-projects/jg926a/` and U-Boot tree `/home/zero/u-boot-jg926a/`
+- **Build & REA workspace on `.15`**: `<workspace>/` and U-Boot tree `<u-boot-tree>/`
 
 ## 2. 32 MiB SPI-NOR Map & Protected Zones
 | Range | Size | Partition / Content | Safety |
@@ -31,8 +31,8 @@ Runbook for operating, upgrading, recovering, and maintaining the production **H
 
 ## 3. Custom U-Boot 2026.10 v3 Commands & Recovery
 - **Boot-loop prevention**: `bootlimit=3`, bootcount SRAM `0xbf00ff80` (survives hardware reset), `altbootcmd=run recovery`.
-- **Recovery env defaults**: `ipaddr=192.168.1.102`, `serverip=192.168.1.15`, `recovery_file=jg926a-recovery.bin`, `sysupgrade_file=jg926a-sysupgrade.bin`.
-- **TFTP commands** (serve `/home/zero/rea-projects/jg926a/payloads/` on `.15:69`):
+- **Recovery env defaults**: `ipaddr=192.168.1.102`, `serverip=<tftp-server-ip>`, `recovery_file=jg926a-recovery.bin`, `sysupgrade_file=jg926a-sysupgrade.bin`.
+- **TFTP commands** (serve `<workspace>/payloads/` on `.15:69`):
   - `run tftp_boot` — boots OpenWrt initramfs (`h3cbootm`) into RAM without flashing.
   - `run tftp_restore` — validates `h3c-vfs` + `openwrt-kernel.bin` + JG926A IDs (`0x3c010501`/`0x00010029`), flashes `0x300000`, verifies byte-for-byte (`h3crestore`), and calls `h3cboot`.
   - Clear bootcount manually: `mw.l 0xbf00ff80 0; mw.l 0xbf00ff84 0`.
@@ -48,7 +48,7 @@ Runbook for operating, upgrading, recovering, and maintaining the production **H
   - `/www/luci-static/resources/view/poe/`
   - `/usr/libexec/poe-verify.sh`
   - *(Note: `/etc/rc.local` is preserved automatically by OpenWrt.)*
-- Latest config backup: `.15:/home/zero/rea-projects/jg926a/backups/jg926a-25.12.7-config-backup.tar.gz`.
+- Latest config backup: `<build-host>:<workspace>/backups/jg926a-25.12.7-config-backup.tar.gz`.
 
 ## 5. Production PoE+ 370 W Subsystem (`realtek-poe` on `/dev/ttyS1`)
 - **Live Silicon** (verified via opcode `0x55`): Nuvoton **`M0516LDE`** (`SYS_PDID = 0x30005A00`, 64 KiB APROM / 4 KiB LDROM / 4 KiB SRAM) + **3× Broadcom `BCM59121 B0`** (`device_id = 57633` / `0xE121`).
@@ -78,7 +78,7 @@ Because OpenWrt `25.12.7` has no official `luci-app-poe` package for `realtek-po
 - **Menu cache tip**: LuCI caches `/cgi-bin/luci/admin/menu` in browser **`sessionStorage`** (`luci-session-store`). After installing or updating `menu.d` files, open a **new browser tab** or **log out and back in** — `Ctrl+Shift+R` alone does not clear `sessionStorage`.
 
 ## 7. Read-Only Backup Inventory (`chmod 444` on `.15` & Windows)
-Location: `.15:/home/zero/rea-projects/jg926a/backups/poe_firmware/` (mirrored locally in `backups/poe_firmware/`):
+Location: `<build-host>:<workspace>/backups/poe_firmware/` (mirrored locally in `backups/poe_firmware/`):
 | File | Size | SHA-256 | Notes |
 |---|---:|---|---|
 | `jg926a_poe_m0516lde1_1.4.0_b3_raw_40k.bin` | `40,960 B` | `b1bccbe9f99ac4d3702c23a9fc30d64a994265e0c5ec7d757dd6280d99b285e2` | Stock OEM APROM (`CRC=0x2b75`) |

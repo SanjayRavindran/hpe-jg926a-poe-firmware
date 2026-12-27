@@ -503,11 +503,9 @@ void IRQ2_ADC_Handler(void)
                    ((uint32_t)(int32_t)g_port_trim_curr[6] << 16u) |
                    ((uint32_t)(uint8_t)g_port_trim_curr[7] << 24u);
 
-    bcm_class_step(&g_state);
+    /* bcm_class_step() and bcm_check_power_bank() run in main loop (bcm_fsm_step)
+     * to keep IRQ2 latency and peak stack minimal. */
     bcm_telemetry_update(&g_state);
-    if ((g_state.global_flags & 0x08u) != 0u) {
-        bcm_check_power_bank(&g_state);
-    }
 }
 
 void IRQ3_Port0_Handler(void)  { handle_port_irq(0u); }

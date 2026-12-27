@@ -10,7 +10,7 @@
 
 - **Source dump:** `backups/poe_firmware/jg926a_poe_m0516lde1_ldrom_4k.bin` (`4,096 B`, `4,044 B` used `0x0000..0x0FCB`, SHA-256 `f327f893bf991983e1b65b2e02fd8d3079f9e71edc68524c4d650941c395607e`).
 - **Wrapped ELF:** `analysis/poe_m0516lde1_ldrom.elf` (ARM Cortex-M0 Thumb, VMA `0x00000000`, `Initial_SP=0x20000728`, `Reset_Handler=0x000000D5`, byte-exact roundtrip verified).
-- **Decompiled tree:** `/home/zero/rea-projects/jg926a/analysis/poe_m0516lde1_ldrom_decomp/functions/` (`36/36` functions).
+- **Decompiled tree:** `<workspace>/analysis/poe_m0516lde1_ldrom_decomp/functions/` (`36/36` functions).
 
 ### 1.1 Key Function Map
 | Address | Role |
