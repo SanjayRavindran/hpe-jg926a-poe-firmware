@@ -249,7 +249,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
             tx[2] = port;
             tx[3] = 0u;
         } else if (port < st->num_ports) {
-            port_cfg_set_detect(&st->port_cfg[port], rx[3]);
+            uint8_t phy = log_to_phy(st, port);
+            port_cfg_set_detect(&st->port_cfg[phy], rx[3]);
             st->config_dirty = 1u;
             tx[2] = port;
             tx[3] = 0u;
@@ -264,7 +265,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
             uint8_t p = rx[2u + k * 2u];
             uint8_t en = rx[3u + k * 2u];
             if (p != 0xFFu && p < st->num_ports) {
-                port_cfg_set_class_en(&st->port_cfg[p], en);
+                uint8_t phy = log_to_phy(st, p);
+                port_cfg_set_class_en(&st->port_cfg[phy], en);
                 tx[2u + k * 2u] = p;
                 tx[3u + k * 2u] = 0u;
                 st->config_dirty = 1u;
@@ -284,7 +286,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
             tx[2] = port;
             tx[3] = 0u;
         } else if (port < st->num_ports) {
-            port_cfg_set_disc(&st->port_cfg[port], rx[3]);
+            uint8_t phy = log_to_phy(st, port);
+            port_cfg_set_disc(&st->port_cfg[phy], rx[3]);
             st->config_dirty = 1u;
             tx[2] = port;
             tx[3] = 0u;
@@ -299,7 +302,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
             uint8_t p = rx[2u + k * 2u];
             uint8_t ltype = rx[3u + k * 2u];
             if (p != 0xFFu && p < st->num_ports) {
-                st->port_cfg[p].limit_type = (uint8_t)(ltype & 0x03u);
+                uint8_t phy = log_to_phy(st, p);
+                st->port_cfg[phy].limit_type = (uint8_t)(ltype & 0x03u);
                 tx[2u + k * 2u] = p;
                 tx[3u + k * 2u] = 0u;
                 st->config_dirty = 1u;
@@ -311,8 +315,9 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
     case POE_CMD_PORT_LIMIT_VAL:
         /* Broadcom dialect 0x16: rx[2]=port, rx[3]=budget in 0.2 W units */
         if (port < st->num_ports) {
-            st->port_cfg[port].limit_02w = rx[3];
-            st->port_cfg[port].limit_w = (uint8_t)(rx[3] / 5u);
+            uint8_t phy = log_to_phy(st, port);
+            st->port_cfg[phy].limit_02w = rx[3];
+            st->port_cfg[phy].limit_w = (uint8_t)(rx[3] / 5u);
             st->config_dirty = 1u;
             tx[2] = port;
             tx[3] = 0u;
@@ -350,7 +355,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
             uint8_t p = rx[2u + k * 2u];
             uint8_t prio = rx[3u + k * 2u];
             if (p != 0xFFu && p < st->num_ports) {
-                st->port_cfg[p].priority = (uint8_t)(prio & 0x03u);
+                uint8_t phy = log_to_phy(st, p);
+                st->port_cfg[phy].priority = (uint8_t)(prio & 0x03u);
                 tx[2u + k * 2u] = p;
                 tx[3u + k * 2u] = 0u;
                 st->config_dirty = 1u;
@@ -366,15 +372,16 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
             uint8_t p = rx[2u + k * 2u];
             uint8_t mode = (uint8_t)(rx[3u + k * 2u] & 0x03u);
             if (p != 0xFFu && p < st->num_ports) {
-                port_cfg_set_mode(&st->port_cfg[p], mode);
-                st->port_cfg[p].poe_plus = (mode >= POE_MODE_PRE_POE_PLUS) ? 1u : 0u;
-                if (st->port_cfg[p].limit_type != 2u) {
-                    st->port_cfg[p].limit_w = st->port_cfg[p].poe_plus
-                                                  ? POE_PORT_DEFAULT_WATTS_AT
-                                                  : POE_PORT_DEFAULT_WATTS_AF;
-                    st->port_cfg[p].limit_02w = st->port_cfg[p].poe_plus
-                                                    ? POE_PORT_DEFAULT_02W_AT
-                                                    : POE_PORT_DEFAULT_02W_AF;
+                uint8_t phy = log_to_phy(st, p);
+                port_cfg_set_mode(&st->port_cfg[phy], mode);
+                st->port_cfg[phy].poe_plus = (mode >= POE_MODE_PRE_POE_PLUS) ? 1u : 0u;
+                if (st->port_cfg[phy].limit_type != 2u) {
+                    st->port_cfg[phy].limit_w = st->port_cfg[phy].poe_plus
+                                                    ? POE_PORT_DEFAULT_WATTS_AT
+                                                    : POE_PORT_DEFAULT_WATTS_AF;
+                    st->port_cfg[phy].limit_02w = st->port_cfg[phy].poe_plus
+                                                      ? POE_PORT_DEFAULT_02W_AT
+                                                      : POE_PORT_DEFAULT_02W_AF;
                 }
                 tx[2u + k * 2u] = p;
                 tx[3u + k * 2u] = 0u;
@@ -457,7 +464,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
     case POE_CMD_GET_PORT_CFG:
         /* Aligned to realtek-poe poe_reply_port_config (0x25) */
         if (port < st->num_ports) {
-            const bcm59121_port_cfg_t *c = &st->port_cfg[port];
+            uint8_t phy = log_to_phy(st, port);
+            const bcm59121_port_cfg_t *c = &st->port_cfg[phy];
             tx[2] = port;
             tx[3] = (uint8_t)(c->enable & 0x03u);
             tx[4] = (uint8_t)(c->action_flags & 0x01u); /* auto_powerup */
@@ -471,7 +479,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
     case POE_CMD_GET_PORT_DETAIL:
         /* Aligned to realtek-poe poe_reply_port_ext_config (0x26) */
         if (port < st->num_ports) {
-            const bcm59121_port_cfg_t *c = &st->port_cfg[port];
+            uint8_t phy = log_to_phy(st, port);
+            const bcm59121_port_cfg_t *c = &st->port_cfg[phy];
             tx[2] = port;
             tx[3] = port_cfg_get_mode(c);
             tx[4] = (uint8_t)(c->limit_type & 0x03u);
@@ -488,8 +497,9 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
         for (k = 0u; k < 4u; k++) {
             uint8_t p = rx[2u + k * 2u];
             if (p != 0xFFu && p < st->num_ports) {
+                uint8_t phy = log_to_phy(st, p);
                 tx[2u + k * 2u] = p;
-                tx[3u + k * 2u] = (uint8_t)(st->port_telem[p].status & 0x0Fu);
+                tx[3u + k * 2u] = (uint8_t)(st->port_telem[phy].status & 0x0Fu);
             } else {
                 tx[2u + k * 2u] = 0xFFu;
                 tx[3u + k * 2u] = 0xFFu;

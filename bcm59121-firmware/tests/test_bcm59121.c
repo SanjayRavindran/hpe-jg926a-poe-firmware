@@ -175,16 +175,111 @@ static void test_uvlo_ovlo_and_bank_shed(void)
     assert(((st.status[0].s[1] >> 4u) & 7u) == BCM_DET_RAIL_LOCK);
     assert((st.status[0].s[3] & 7u) == BCM_ST_OTHERFAULT);
 
-    /* Power bank fast-shed */
+    /* Power bank fast-shed (SW mode) */
     st.v48_raw = BCM_V48_DEFAULT;
     st.global_flags = 0x08u;
-    st.shed_masks_hw[1] = 0x0004u; /* shed on bank 2 */
+    st.shed_masks_cfg[1] = 0x0004u; /* shed on bank 2 */
+    st.shed_masks_hw[1] = 0x0004u;
     st.status[1].s[1] |= 0x08u;
     st.cfg[1].enable = 1u;
     g_bank = 2u;
     bcm_check_power_bank(&st);
     assert((st.status[1].s[1] & 0x08u) == 0u);
     printf("  [PASS] 4. UVLO rail lockout & power-bank fast-shed\n");
+}
+
+static void test_round32_edge_case_fixes(void)
+{
+    /* (a) E6a: HW mode asymmetric power-bank shed (P0 sheds on bank 3, P1 on bank 2) */
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    uint8_t rx[BCM_CFG_LEN] = { 0 };
+    rx[0] = BCM_CFG_CMD;
+    rx[0x01] = 0x00u; rx[0x02] = 0x08u; /* P0 -> bank 3 */
+    rx[0x03] = 0x00u; rx[0x04] = 0x04u; /* P1 -> bank 2 */
+    rx[0x12 + 0] = 0x5Au; /* P0 forced/test on */
+    rx[0x12 + 5] = 0x5Au; /* P1 forced/test on */
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    assert(g_fet_on[0] == 1u && g_fet_on[1] == 1u);
+    g_bank = 3u;
+    bcm_check_power_bank(&st);
+    assert(g_fet_on[0] == 0u && g_fet_on[1] == 1u);
+
+    /* (b) E2b: 2-event C4 -> C7 overcurrent faults cleanly */
+    reset_stubs();
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    memset(rx, 0, sizeof(rx));
+    rx[0] = BCM_CFG_CMD;
+    rx[0x12] = 0x59u; rx[0x13] = 0x9Bu; rx[0x14] = 0x4Du;
+    g_det[0] = BCM_DET_VALID_PD;
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    bcm_handle_port_fault(&st, 0u, 0x40u);
+    bcm_fsm_step(&st);
+    g_cls_raw[0] = 0x0700u; /* Event 1: Class 4 */
+    tick_ms(&st, 200u);
+    g_cls_raw[0] = 0x0900u; /* Event 2: Class 7 overcurrent */
+    tick_ms(&st, 400u);
+    assert(st.cb[0].detected_class == 7u);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_OTHERFAULT);
+
+    /* (c) E2d: FSM_CLASS_WAIT watchdog timeout sets s[1]|=0x70, s[0]|=0x38, ev|=0x10 */
+    reset_stubs();
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    st.cfg[0].enable = 1u;
+    st.cb[0].fsm_state = FSM_CLASS_WAIT;
+    st.cb[0].timer2 = 220u;
+    st.cb[0].timer2_mask = BCM_EV_CLASS_TO;
+    st.cbank[0].pending_mask = 0x01u;
+    st.cbank[0].timer = 250u; /* stall class bank */
+    tick_ms(&st, 2210u);
+    assert((st.status[0].s[1] & 0x70u) == 0x70u);
+    assert((st.status[0].s[0] & 0x38u) == 0x38u);
+    assert((st.port_events[0] & BCM_HEV_CLASS_INV) != 0u);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_OTHERFAULT);
+
+    /* (d) E4a: auto_powerup (b0 & 4) bypasses wait & turns FET ON */
+    reset_stubs();
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    memset(rx, 0, sizeof(rx));
+    rx[0] = BCM_CFG_CMD;
+    rx[0x12] = 0x1Du; /* class_en=0, det=3, field1=1(auto_pwr), en=1 */
+    g_det[0] = BCM_DET_VALID_PD;
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    bcm_handle_port_fault(&st, 0u, 0x40u);
+    bcm_fsm_step(&st);
+    assert(g_fet_on[0] == 1u && st.cb[0].fsm_state == FSM_INRUSH);
+
+    /* (e) E4b: host grant never arrives -> 2.48 s backoff returns to Searching */
+    reset_stubs();
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    memset(rx, 0, sizeof(rx));
+    rx[0] = BCM_CFG_CMD;
+    rx[0x12] = 0x19u; /* class_en=0, det=3, field1=0, en=1 */
+    g_det[0] = BCM_DET_VALID_PD;
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    bcm_handle_port_fault(&st, 0u, 0x40u);
+    bcm_fsm_step(&st);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_REQUESTING);
+    tick_ms(&st, 2500u);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_SEARCHING);
+
+    /* (f) E5b: SW power-limit overload cuts FET when power_dw > limit_dw */
+    reset_stubs();
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    st.cfg[0].enable = 1u;
+    st.cfg[0].limit_type = 2u;
+    st.cfg[0].limit_02w = 25u; /* 5.0 W */
+    st.cb[0].fsm_state = FSM_DELIVERING;
+    st.status[0].s[1] |= 0x08u;
+    st.telem[0].power_dw = 100u; /* 10.0 W > 5.0 W */
+    g_fet_on[0] = 1u;
+    st.cb[0].timer2 = 2u;
+    st.cb[0].timer2_mask = BCM_EV_DELIV_TICK;
+    tick_ms(&st, 30u);
+    assert(g_fet_on[0] == 0u && st.cb[0].fsm_state == FSM_FAULT_COOLDOWN1);
+    assert((st.port_events[0] & BCM_HEV_FAULT) != 0u);
+    printf("  [PASS] 11. Round 3.2 fixes (E6a asym bank, E2b C4->C7, E2d timeout, E4a/b, E5b SW ovld)\n");
 }
 
 static void test_telemetry_scaling_and_ilim(void)
@@ -379,6 +474,7 @@ int main(void)
     test_global_disable_and_4byte_clear();
     test_async_hw_detect_and_timeout_abort();
     test_rc_sampler_and_fet_pg_dropout();
-    printf("ALL 10/10 BCM59121 B0 HOST UNIT TESTS PASSED\n");
+    test_round32_edge_case_fixes();
+    printf("ALL 11/11 BCM59121 B0 HOST UNIT TESTS PASSED\n");
     return 0;
 }

@@ -48,8 +48,17 @@ return baseclass.extend({
 		var info = data && data[0] ? data[0] : {};
 		var debug = data && data[1] ? data[1] : {};
 
-		if (!info || (!info.firmware && !info.ports))
-			return null;
+		if (!info || (!info.firmware && !info.ports)) {
+			return E('table', { 'class': 'table' }, [
+				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td left', 'width': '33%' }, _('Controller')),
+					E('td', { 'class': 'td left' }, [
+						E('em', {}, _('realtek-poe temporarily unavailable — retrying automatically... ')),
+						E('a', { 'href': L.url('admin/network/poe/status') }, _('Manage PoE ports'))
+					])
+				])
+			]);
+		}
 
 		var ports = info.ports && typeof info.ports === 'object' ? info.ports : {};
 		var portNames = sortPortNames(Object.keys(ports));

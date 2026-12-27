@@ -424,8 +424,10 @@ static void test_diag_2way_and_shedding(poe_state_t *st)
     poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
     assert(tx[2] == 0u && tx[3] == 30u);
 
-    /* 0x0E FACTORY_MAP_SET (logical 0 -> physical 5) + verify 0x29 indirection */
+    /* 0x0E FACTORY_MAP_SET (logical 0 -> physical 5) + verify 0x29, 0x16, 0x25, 0x26, 0x28 indirection */
     st->port_telem[5].power_dw = 120u;
+    st->port_telem[5].status = PSE_STATUS_DELIVERING;
+    st->port_telem[0].status = PSE_STATUS_DISABLED;
     args[0] = 0u; args[1] = 5u;
     build_frame(rx, POE_CMD_FACTORY_MAP_SET, 16u, args);
     poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
@@ -434,6 +436,23 @@ static void test_diag_2way_and_shedding(poe_state_t *st)
     build_frame(rx, POE_CMD_GET_PORT_WATT_INT, 17u, args);
     poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
     assert(tx[2] == 0u && tx[3] == 12u);
+    args[0] = 0u; args[1] = 95u; /* 19.0 W via logical 0 -> physical 5 */
+    build_frame(rx, POE_CMD_PORT_LIMIT_VAL, 18u, args);
+    poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
+    assert(st->port_cfg[5].limit_02w == 95u);
+    args[0] = 0u;
+    build_frame(rx, POE_CMD_GET_PORT_DETAIL, 19u, args);
+    poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
+    assert(tx[2] == 0u && tx[5] == 95u && tx[7] == 5u);
+    st->port_cfg[5].enable = 0u; st->port_cfg[0].enable = 1u;
+    args[0] = 0u;
+    build_frame(rx, POE_CMD_GET_PORT_CFG, 20u, args);
+    poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
+    assert(tx[2] == 0u && tx[3] == 0u);
+    memset(args, 0xFF, sizeof(args)); args[0] = 0u; args[1] = 1u;
+    build_frame(rx, POE_CMD_GET_PORT_SHORT_ST, 21u, args);
+    poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
+    assert(tx[2] == 0u && tx[3] == PSE_STATUS_DELIVERING);
 
     /* 0xE0 C0 AA LDROM handoff request (OEM: rx[0]=0xE0, rx[1]=0xC0, rx[2]=0xAA) */
     memset(args, 0xFF, sizeof(args));

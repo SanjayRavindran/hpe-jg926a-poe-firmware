@@ -351,10 +351,15 @@ void bcm59121_poll_step(bcm59121_chip_t *chips, uint8_t num_chips,
         if (hal_i2c0_write_read(ch->i2c_addr, nullptr, 0u, rx, sizeof(rx))) {
             /* Schedule non-blocking reload if BCM59121 reports BootROM:
              *   - Stock/legacy signature: (rx[0] & 0x8F) == 0x80
-             *   - Live BCM59121 B0 BootROM SLA+R signature (observed on JG926A):
-             *     00 00 00 00 00 00 10 00 00 00 00 00 80 00 00 00 */
-            if (((rx[0] & 0x8Fu) == 0x80u) ||
-                (rx[0] == 0x00u && rx[6] == 0x10u && rx[12] == 0x80u)) {
+             *   - Live BCM59121 B0 BootROM SLA+R signature (observed on JG926A across all 3 chips):
+             *     ch0 (0x20): 00 00 00 00 00 00 00 00 00 00 00 00 80 00 00 00
+             *     ch1 (0x22): 00 00 00 00 00 00 08 00 00 00 00 00 80 00 00 00
+             *     ch2 (0x24): 00 00 00 00 00 00 10 00 00 00 00 00 80 00 00 00
+             *     (rx[6] = chip_idx << 3, rx[12] = 0x80) */
+            const bool is_bootrom_legacy = ((rx[0] & 0x8Fu) == 0x80u);
+            const bool is_bootrom_b0 = (rx[0] == 0x00u && rx[1] == 0x00u &&
+                                        rx[12] == 0x80u && ((rx[6] & 0x07u) == 0u));
+            if (is_bootrom_legacy || is_bootrom_b0) {
                 ch->fw_loaded = false;
                 ch->reload_chunk = 0u;
                 ch->reload_wait_ticks = 0u;

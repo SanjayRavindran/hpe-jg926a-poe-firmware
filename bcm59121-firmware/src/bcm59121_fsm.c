@@ -140,6 +140,34 @@ static void enter_searching(bcm_state_t *st, uint8_t port)
     st->cb[port].pending   = 1u;
 }
 
+static void start_inrush(bcm_state_t *st, uint8_t port)
+{
+    bcm_port_cb_t *cb = &st->cb[port];
+    fet_ctrl(st, port, 1u, st->cfg[port].four_pair_en);
+    cb->ilim_reg = bcm_calc_ilim_reg(st, port);
+    if (st->ops != nullptr && st->ops->set_ilim != nullptr) {
+        st->ops->set_ilim(port, cb->ilim_reg);
+    }
+    cb->fsm_state = FSM_INRUSH;
+    set_pse_status(st, port, BCM_ST_DELIVERING);
+    cb->timer2 = 0u;
+    arm_timer(cb, 1u, 37u, BCM_EV_RAMP_DONE);
+}
+
+static void enter_power_request(bcm_state_t *st, uint8_t port)
+{
+    st->port_events[port] |= BCM_HEV_CLASS_REQ;
+    /* Exact Stock 0x61ce auto-powerup: b0 bit 2 (field1) or global_flags bit 0 */
+    if ((st->cfg[port].field1 != 0u) || ((st->global_flags & 0x01u) != 0u)) {
+        start_inrush(st, port);
+        return;
+    }
+    st->cb[port].fsm_state = FSM_POWER_REQUEST;
+    set_pse_status(st, port, BCM_ST_REQUESTING);
+    /* Exact Stock 0x6182 2.48 s (0xF8 * 10 ms) grant timeout backoff */
+    arm_timer(&st->cb[port], 2u, 248u, BCM_EV_GRANT_TO);
+}
+
 static void start_hw_detect(bcm_state_t *st, uint8_t port)
 {
     zero_mem(&st->rc[port], sizeof(st->rc[port]));
@@ -337,14 +365,7 @@ void bcm_apply_config_26(bcm_state_t *st, const uint8_t *rx, size_t len)
         }
         /* Power grant bit 0 in M0516 -> clear turn-off request */
         if ((act & 0x01u) != 0u && st->cb[p].fsm_state == FSM_POWER_REQUEST) {
-            fet_ctrl(st, p, 1u, st->cfg[p].four_pair_en);
-            st->cb[p].ilim_reg = bcm_calc_ilim_reg(st, p);
-            if (st->ops != nullptr && st->ops->set_ilim != nullptr) {
-                st->ops->set_ilim(p, st->cb[p].ilim_reg);
-            }
-            st->cb[p].fsm_state = FSM_INRUSH;
-            set_pse_status(st, p, BCM_ST_DELIVERING);
-            arm_timer(&st->cb[p], 1u, 37u, BCM_EV_RAMP_DONE);
+            start_inrush(st, p);
         }
     }
 }
@@ -438,7 +459,8 @@ void bcm_check_power_bank(bcm_state_t *st)
         st->last_power_bank = st->power_bank;
         const uint16_t bank_bit = k_pbank_mask[st->power_bank & 0x0Fu];
         for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
-            if ((st->shed_masks_hw[p] & bank_bit) != 0u && (st->status[p].s[1] & 0x08u) != 0u) {
+            /* shed_masks_cfg[p] is always port-indexed (unlike transposed shed_masks_hw) */
+            if ((st->shed_masks_cfg[p] & bank_bit) != 0u && (st->status[p].s[1] & 0x08u) != 0u) {
                 bcm_soft_reset_port(st, p);
             }
         }
@@ -544,7 +566,7 @@ void bcm_class_step(bcm_state_t *st)
             if (st->ops != nullptr && st->ops->set_class_pulse != nullptr) {
                 st->ops->set_class_pulse(b, p, 0u);
             }
-            const uint8_t cls = (cb->class1 == cb->class2) ? cb->class1 : cb->class1;
+            const uint8_t cls = (cb->class1 == 7u || cb->class2 == 7u) ? 7u : cb->class1;
             st->cb[p].detected_class = cls;
             st->status[p].s[0] = (uint8_t)((st->status[p].s[0] & 0x07u) | ((cls & 7u) << 3u));
             if (cb->class1 == 4u && cb->class2 == 4u) {
@@ -643,10 +665,10 @@ void bcm_fsm_step(bcm_state_t *st)
                         const uint8_t b = (uint8_t)(p >> 2u);
                         st->cbank[b].pending_mask |= (uint8_t)(1u << (p & 3u));
                         cb->fsm_state = FSM_CLASS_WAIT;
+                        /* 2.20 s watchdog (> 4 x 510 ms worst-case bank queue) */
+                        arm_timer(cb, 2u, 220u, BCM_EV_CLASS_TO);
                     } else {
-                        st->port_events[p] |= BCM_HEV_CLASS_REQ;
-                        cb->fsm_state = FSM_POWER_REQUEST;
-                        set_pse_status(st, p, BCM_ST_REQUESTING);
+                        enter_power_request(st, p);
                     }
                 } else {
                     cb->fsm_state = FSM_SEARCHING;
@@ -668,15 +690,31 @@ void bcm_fsm_step(bcm_state_t *st)
         }
         case FSM_CLASS_WAIT: {
             if ((ev & BCM_EV_CLASS_DONE) != 0u) {
+                cb->timer2 = 0u;
                 if (cb->detected_class == 7u) {
                     cb->fsm_state = FSM_FAULT_COOLDOWN1;
                     set_pse_status(st, p, BCM_ST_OTHERFAULT);
                     arm_timer(cb, 2u, 50u, 0x0020u);
                 } else {
-                    st->port_events[p] |= BCM_HEV_CLASS_REQ;
-                    cb->fsm_state = FSM_POWER_REQUEST;
-                    set_pse_status(st, p, BCM_ST_REQUESTING);
+                    enter_power_request(st, p);
                 }
+            } else if ((ev & BCM_EV_CLASS_TO) != 0u) {
+                /* Exact Stock 0x62f2 classification timeout fault */
+                const uint8_t b = (uint8_t)(p >> 2u);
+                st->cbank[b].pending_mask &= (uint8_t)(~(1u << (p & 3u)));
+                st->status[p].s[1] = (uint8_t)((st->status[p].s[1] & 0xFDu) | 0x70u);
+                st->status[p].s[0] |= 0x38u;
+                st->port_events[p] |= BCM_HEV_CLASS_INV;
+                cb->fsm_state = FSM_FAULT_COOLDOWN1;
+                set_pse_status(st, p, BCM_ST_OTHERFAULT);
+                arm_timer(cb, 2u, 50u, 0x0020u);
+            }
+            break;
+        }
+        case FSM_POWER_REQUEST: {
+            if ((ev & BCM_EV_GRANT_TO) != 0u) {
+                enter_searching(st, p);
+                arm_timer(cb, 1u, 50u, BCM_EV_TRIG);
             }
             break;
         }
@@ -718,6 +756,17 @@ void bcm_fsm_step(bcm_state_t *st)
                 cb->fsm_state = FSM_FAULT_COOLDOWN1;
                 set_pse_status(st, p, BCM_ST_OTHERFAULT);
                 st->port_events[p] |= BCM_HEV_FAULT;
+                arm_timer(cb, 2u, 50u, 0x0020u);
+                break;
+            }
+            const uint16_t lim_dw = bcm_calc_port_limit_dw(st, p);
+            if (lim_dw > 0u && st->telem[p].power_dw > lim_dw) {
+                fet_ctrl(st, p, 0u, 0u);
+                set_det_res(st, p, BCM_DET_VALID_SIG);
+                st->telem[p].retry_cnt++;
+                st->port_events[p] |= BCM_HEV_FAULT;
+                cb->fsm_state = FSM_FAULT_COOLDOWN1;
+                set_pse_status(st, p, BCM_ST_OTHERFAULT);
                 arm_timer(cb, 2u, 50u, 0x0020u);
                 break;
             }

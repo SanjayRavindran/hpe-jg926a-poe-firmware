@@ -116,6 +116,8 @@ return view.extend({
 		var self = this;
 		return this.load().then(function(data) {
 			dom.content(container, self.renderContent(data, container));
+		}).catch(function() {
+			/* Keep polling on transient RPC error (e.g. during daemon restart). */
 		});
 	},
 
@@ -298,7 +300,9 @@ return view.extend({
 
 		if (portNames.length === 0) {
 			rows.push(E('tr', { 'class': 'tr placeholder' }, [
-				E('td', { 'class': 'td', 'colspan': '7' }, E('em', {}, _('No PoE port data available.')))
+				E('td', { 'class': 'td', 'colspan': '7' },
+					E('div', { 'class': 'alert-message warning', 'style': 'margin:.25em 0' },
+						_('realtek-poe is temporarily unavailable or restarting — retrying every 5 seconds...')))
 			]));
 		}
 
