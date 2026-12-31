@@ -106,6 +106,7 @@ typedef struct {
 } poe_hal_ops_t;
 
 typedef struct {
+    const poe_hal_ops_t *hal;
     uint8_t num_ports;
     uint8_t num_chips;
     uint8_t port_map_en;
@@ -134,6 +135,7 @@ typedef struct {
     uint8_t factory_rst_requested;
     uint8_t i2c_err_cnt;
     uint8_t bcm_reload_cnt;
+    uint8_t shed_recover_ticks;
     uint8_t chip_addrs[BCM59121_MAX_CHIPS];
     uint16_t chip_reset_mask;
     uint16_t budget_dw[POE_MAX_BANKS]; /* 0x20000370 (0.1 W units, matching OEM 0x23/0x27) */
@@ -145,7 +147,6 @@ typedef struct {
     bcm59121_port_cfg_t port_cfg[BCM59121_MAX_PORTS];
     bcm59121_port_telem_t port_telem[BCM59121_MAX_PORTS];
     uint8_t shed_active[BCM59121_MAX_PORTS];
-    const poe_hal_ops_t *hal;
 } poe_state_t;
 
 [[nodiscard]] uint8_t poe_frame_checksum(const uint8_t frame[POE_FRAME_LEN - 1u]);

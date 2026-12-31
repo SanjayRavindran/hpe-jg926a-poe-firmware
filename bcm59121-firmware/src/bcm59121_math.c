@@ -222,6 +222,13 @@ void bcm_telemetry_update(bcm_state_t *st)
     if (st == nullptr) {
         return;
     }
+    /* Stock 0x4df6 -> 0x7340 clocks IEEE 802.3at classification off the 1 kHz (1 ms)
+     * ADC conversion interrupt (15 ms Ev1 + 12 ms Mk1 + 15 ms Ev2 + 9 ms Mk2 = 51 ms). */
+    for (uint8_t b = 0u; b < 2u; ++b) {
+        if (st->cbank[b].timer > 0u) {
+            st->cbank[b].timer--;
+        }
+    }
     for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
         bcm_port_telem_t *t = &st->telem[p];
         /* Always export per-port calibrated raw temp (0x856C) */

@@ -18,6 +18,8 @@ This tool defaults to --dry-run and refuses to open any serial port without expl
 from __future__ import annotations
 
 import argparse
+import fcntl
+import os
 import struct
 import sys
 import time
@@ -106,6 +108,29 @@ def main() -> int:
     poll_timeout = max(0.05, 1.0 * sc)
     print(f"Opening {args.port} at {args.baud} 8N1...")
     with serial.Serial(args.port, args.baud, timeout=poll_timeout) as ser:
+        try:
+            fcntl.flock(ser.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            print(f"ABORT: {args.port} is locked by another process ({exc}; stop /etc/init.d/poe first).", file=sys.stderr)
+            return 2
+        if not str(args.port).startswith(("/dev/pts/", "/dev/ttys")) and Path("/proc").is_dir():
+            tgt = os.fstat(ser.fileno())
+            my_pid = os.getpid()
+            for pdir in Path("/proc").iterdir():
+                if not pdir.name.isdigit() or int(pdir.name) == my_pid:
+                    continue
+                fddir = pdir / "fd"
+                try:
+                    for fde in fddir.iterdir():
+                        try:
+                            st = os.stat(fde)
+                            if st.st_dev == tgt.st_dev and st.st_ino == tgt.st_ino:
+                                print(f"ABORT: {args.port} is open by PID {pdir.name} (stop /etc/init.d/poe first).", file=sys.stderr)
+                                return 2
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
         def poll_aprom_alive() -> bytes:
             ser.reset_input_buffer()
             ser.write(plan["poll_status"])
@@ -166,7 +191,8 @@ def main() -> int:
                 ser.flush()
                 r61 = ser.read(12)
                 print(f"Post-commit 0x61 reply: {r61.hex(' ')}")
-                if len(r61) != 12 or r61[0] != 0x61 or r61[2] != 0 or r61[7] != 1 or r61[8:10] != b"P2":
+                tag = bytes(r61[8:10]) if len(r61) == 12 else b""
+                if len(r61) != 12 or r61[0] != 0x61 or r61[2] != 0 or r61[7] != 1 or tag not in (b"P2", b"CR"):
                     print("ERROR: Post-commit 0x61 verification failed!", file=sys.stderr)
                     return 5
                 ser.reset_input_buffer()
@@ -174,8 +200,15 @@ def main() -> int:
                 ser.flush()
                 r63 = ser.read(12)
                 print(f"Post-commit 0x63 reply: {r63.hex(' ')}")
-                if len(r63) != 12 or r63[0] != 0x63 or r63[2] != 0 or r63[10] != ord("A"):
+                if len(r63) != 12 or r63[0] != 0x63 or r63[2] != 0:
                     print("ERROR: Post-commit 0x63 verification failed!", file=sys.stderr)
+                    return 6
+                if tag == b"CR":
+                    if not (1 <= r63[10] <= 12):
+                        print("ERROR: Post-commit 0x63 Track B chip count invalid!", file=sys.stderr)
+                        return 6
+                elif r63[10] != ord("A"):
+                    print("ERROR: Post-commit 0x63 Track A marker invalid!", file=sys.stderr)
                     return 6
     print("IAP stream complete.")
     return 0

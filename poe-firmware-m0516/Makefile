@@ -4,8 +4,8 @@ OBJCOPY    := $(CROSS)objcopy
 SIZE       := $(CROSS)size
 HOST_CC    := gcc
 PYTHON     := python3
-SIM_PYTHON ?= python3
-MIPS_CC    ?= mips-openwrt-linux-musl-gcc
+SIM_PYTHON ?= ../.venv/bin/python3
+MIPS_CC    ?= /home/zero/openwrt-g010sp/staging_dir/toolchain-mips_24kc_gcc-14.3.0_musl/bin/mips-openwrt-linux-musl-gcc
 
 TARGET     := m0516lde1_poe
 BUILD_DIR  := build
@@ -78,7 +78,7 @@ poe-tool:
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) -std=c23 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 		tools/poe_tool.c -o $(BUILD_DIR)/poe_tool_host
-	@if command -v "$(MIPS_CC)" >/dev/null 2>&1; then \
+	@if [ -x "$(MIPS_CC)" ]; then \
 		$(MIPS_CC) -march=4kec -msoft-float -std=c23 -Os -static -Wall -Wextra -Werror \
 			tools/poe_tool.c -o $(BUILD_DIR)/poe_tool_mips_4kec; \
 	else \

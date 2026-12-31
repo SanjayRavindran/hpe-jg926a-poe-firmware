@@ -602,7 +602,7 @@ def run_suite_3_clean_room() -> None:
     assert reps["0x29_wattint"][2] == 0
     assert reps["0x61_crc"][7] == 1 and reps["0x61_crc"][8:10] == b"CR"
     assert reps["0x63_health"][2] == 0 and reps["0x63_health"][10] == 3
-    assert sim.dataflash[0] == 0x96 and sim.dataflash[1] == 6, "0x1B DataFlash hdr not written!"
+    assert sim.dataflash[0] == 0x96 and sim.dataflash[1] in (6, 7), "0x1B DataFlash hdr not written!"
     assert sim.dataflash[0x80] == 0x59 and sim.dataflash[0x82] == 150, f"0x1B 480B port cfg not saved! got {sim.dataflash[0x80:0x85].hex(' ')}"
     assert sim.spi0_shifts >= 3, f"SPI0 3-byte LED shift-out incomplete! shifts={sim.spi0_shifts}"
     assert sim.p1_4_latches >= 1, "P1.4 LED latch pulse never fired!"

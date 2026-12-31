@@ -84,9 +84,13 @@ Verify `CONFIG0 = 0xF82FFF7F` (`CBS=01`, boot from `LDROM v17.1` with IAP). Rest
 ## Phase 2 — Track B (Full Clean-Room C23 Firmware)
 
 ### 2.1 Build & Run Full Offline Verification Matrix
+For the zero-proprietary-byte clean-room triplet (`BCM_FW=clean`, recommended):
 ```sh
+make -C bcm59121-firmware clean all test repro
 cd poe-firmware-m0516
-make clean && make all patch-oem test verify-oem repro && make poe-tool
+make BCM_FW=clean clean all patch-oem test repro poe-tool
+# Or with locally extracted OEM BCM59121 payload (BCM_FW=oem):
+# make BCM_FW=oem clean all patch-oem test verify-oem repro poe-tool
 python3 tools/sim_m0516_hardware.py
 python3 tools/sim_m0516_round3_poe_tool.py
 python3 tools/sim_m0516_round5_live_replay.py
@@ -94,8 +98,8 @@ python3 tools/sim_m0516_round6_boot_to_shutdown.py
 python3 tools/sim_m0516_round7_uart1_survivability.py
 ```
 Confirm:
-- `make test`: `6/6 PASS (ASan/UBSan clean)`
-- `make repro`: bit-for-bit identical across double clean rebuild
+- `make test`: `6/6 PASS (ASan/UBSan clean)` (`bcm59121-firmware`: `12/12 PASS`)
+- `make repro`: bit-for-bit identical across double clean rebuild (`BCM_FW=clean` `CRC=0x5fda`, `BCM_FW=oem` `CRC=0xdc20`)
 - Suites 1–4, 9, 10, 11 (`7/7`), and 12 (`10/10` UART1 survivability) all PASS.
 
 ### 2.2 Stage & Flash Track B (Keep Track A Staged as Instant Rollback!)
@@ -114,7 +118,7 @@ ssh root@192.168.1.20 '
     --port /dev/ttyS1 --verify-patch --i-understand-this-erases-aprom
 '
 ```
-Expected: `CRC-16/BUYPASS=0xfe16`, `683 chunks`, `0x61` `tag=CR.3 match=1`, `0x63` `i2c_err=0 bcm_reload=1 chips=3`.
+Expected: `CRC-16/BUYPASS=0x5fda` (`BCM_FW=clean`) or `0xdc20` (`BCM_FW=oem`), `683 chunks`, `0x61` `tag=CR.3 match=1`, `0x63` `i2c_err=0 bcm_reload=1 chips=3`.
 
 ### 2.3 Run Full Live Hardware Diagnostic
 ```sh

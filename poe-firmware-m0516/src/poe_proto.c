@@ -75,37 +75,70 @@ void poe_budget_enforce(poe_state_t *st)
 {
     uint32_t total_dw = 0u;
     uint32_t limit_dw = (uint32_t)poe_reported_budget_dw(st);
+    const uint16_t bank_bit = (uint16_t)(1u << (st->active_bank & 0x0Fu));
+    bool any_shed = false;
     uint8_t prio;
     uint8_t i;
 
     for (i = 0u; i < st->num_ports; i++) {
-        if (!st->port_cfg[i].enable) {
-            st->shed_active[i] = 0u;
-            st->shed_masks[i] = 0u;
-        }
-        if (st->port_cfg[i].enable &&
-            !st->shed_active[i] &&
-            st->port_telem[i].status == PSE_STATUS_DELIVERING) {
-            total_dw += st->port_telem[i].power_dw;
+        uint8_t phy = log_to_phy(st, i);
+        if (!st->port_cfg[phy].enable) {
+            st->shed_active[phy] = 0u;
+            st->shed_masks[phy] = 0u;
+        } else if (st->shed_active[phy]) {
+            any_shed = true;
+        } else if (st->port_telem[phy].status == PSE_STATUS_DELIVERING) {
+            total_dw += st->port_telem[phy].power_dw;
         }
     }
 
-    /* Shed lowest priority first: 0=Low -> 1=Normal -> 2=High -> 3=Critical */
-    for (prio = 0u; prio <= 3u && total_dw > limit_dw; prio++) {
-        for (i = st->num_ports; i > 0u && total_dw > limit_dw; i--) {
-            uint8_t idx = (uint8_t)(i - 1u);
-            if (st->port_cfg[idx].enable &&
-                !st->shed_active[idx] &&
-                st->port_cfg[idx].priority == prio &&
-                st->port_telem[idx].status == PSE_STATUS_DELIVERING) {
-                total_dw -= st->port_telem[idx].power_dw;
-                st->shed_active[idx] = 1u;
-                st->shed_masks[idx] = 0x0001u; /* hardware bank-0 shed mask for 0x26 */
-                st->port_cfg[idx].action_flags = (uint8_t)((st->port_cfg[idx].action_flags & ~0x01u) | 0x02u);
-                st->port_telem[idx].status = PSE_STATUS_DISABLED;
+    /* Shed lowest priority first: 0=Low -> 1=Normal -> 2=High -> 3=Critical
+     * (exact match to Stock OEM 0x3fe8.c and OpenWrt realtek-poe). */
+    if (total_dw > limit_dw) {
+        st->shed_recover_ticks = 0u;
+        for (prio = 0u; prio <= 3u && total_dw > limit_dw; prio++) {
+            for (i = st->num_ports; i > 0u && total_dw > limit_dw; i--) {
+                uint8_t lport = (uint8_t)(i - 1u);
+                uint8_t idx = log_to_phy(st, lport);
+                if (st->port_cfg[idx].enable &&
+                    !st->shed_active[idx] &&
+                    st->port_cfg[idx].priority == prio &&
+                    st->port_telem[idx].status == PSE_STATUS_DELIVERING) {
+                    total_dw -= st->port_telem[idx].power_dw;
+                    st->shed_active[idx] = 1u;
+                    st->shed_masks[idx] = bank_bit;
+                    st->port_cfg[idx].action_flags = (uint8_t)((st->port_cfg[idx].action_flags & ~0x01u) | 0x02u);
+                    st->port_telem[idx].status = PSE_STATUS_DISABLED;
+                }
             }
         }
+    } else if (any_shed && (limit_dw - total_dw) >= 370u) {
+        /* Safe hysteresis auto-recovery: require >= 37.0 W (full PoE+ guardband) of sustained
+         * headroom for 8 consecutive poll cycles (~5-10 s) before re-enabling ONE highest-priority
+         * shed port, preventing relay chatter while self-healing after transient overload clears. */
+        if (++st->shed_recover_ticks >= 8u) {
+            st->shed_recover_ticks = 0u;
+            bool recovered = false;
+            for (uint8_t rprio = 4u; rprio > 0u && !recovered; rprio--) {
+                uint8_t want_prio = (uint8_t)(rprio - 1u);
+                for (i = 0u; i < st->num_ports; i++) {
+                    uint8_t idx = log_to_phy(st, i);
+                    if (st->port_cfg[idx].enable &&
+                        st->shed_active[idx] &&
+                        st->port_cfg[idx].priority == want_prio) {
+                        st->shed_active[idx] = 0u;
+                        st->shed_masks[idx] = 0u;
+                        st->port_telem[idx].status = PSE_STATUS_SEARCHING;
+                        recovered = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        st->shed_recover_ticks = 0u;
     }
+
     st->consumption_dw = (uint16_t)((total_dw > 0xFFFFu) ? 0xFFFFu : total_dw);
 }
 
@@ -183,11 +216,13 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
         uint8_t i;
         uint8_t en = (rx[2] != 0u) ? 1u : 0u;
         for (i = 0u; i < st->num_ports; i++) {
-            st->port_cfg[i].enable = en;
-            st->shed_active[i] = 0u;
-            st->shed_masks[i] = 0u;
-            st->port_telem[i].status = en ? PSE_STATUS_SEARCHING : PSE_STATUS_DISABLED;
+            uint8_t phy = log_to_phy(st, i);
+            st->port_cfg[phy].enable = en;
+            st->shed_active[phy] = 0u;
+            st->shed_masks[phy] = 0u;
+            st->port_telem[phy].status = en ? PSE_STATUS_SEARCHING : PSE_STATUS_DISABLED;
         }
+        st->shed_recover_ticks = 0u;
         st->config_dirty = 1u;
         tx[2] = 0u;
         break;
@@ -243,7 +278,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
         uint8_t i;
         if (port == POE_PORT_ID_ALL) {
             for (i = 0u; i < st->num_ports; i++) {
-                port_cfg_set_detect(&st->port_cfg[i], rx[3]);
+                uint8_t phy = log_to_phy(st, i);
+                port_cfg_set_detect(&st->port_cfg[phy], rx[3]);
             }
             st->config_dirty = 1u;
             tx[2] = port;
@@ -280,7 +316,8 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
         uint8_t i;
         if (port == POE_PORT_ID_ALL) {
             for (i = 0u; i < st->num_ports; i++) {
-                port_cfg_set_disc(&st->port_cfg[i], rx[3]);
+                uint8_t phy = log_to_phy(st, i);
+                port_cfg_set_disc(&st->port_cfg[phy], rx[3]);
             }
             st->config_dirty = 1u;
             tx[2] = port;
@@ -337,10 +374,11 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
             uint8_t i;
             st->budget_dw[bank] = (uint16_t)(((uint16_t)rx[3] << 8) | rx[4]);
             st->guard_dw[bank]  = (uint16_t)(((uint16_t)rx[5] << 8) | rx[6]);
-            for (i = 0u; i < st->num_ports; i++) {
+            for (i = 0u; i < BCM59121_MAX_PORTS; i++) {
                 st->shed_active[i] = 0u;
                 st->shed_masks[i] = 0u;
             }
+            st->shed_recover_ticks = 0u;
             st->config_dirty = 1u;
         }
         tx[2] = bank;
@@ -553,8 +591,9 @@ void poe_proto_handle_frame(poe_state_t *st, const uint8_t *rx, size_t rx_len, u
         for (i = 0u; i < BCM59121_PORTS_PER_CHIP; i++) {
             uint8_t idx = (uint8_t)(base + i);
             if (idx < st->num_ports) {
-                const bcm59121_port_telem_t *pt = &st->port_telem[idx];
-                tx[3u + i] = (uint8_t)((st->port_cfg[idx].poe_plus ? 0x80u : 0x00u) |
+                uint8_t phy = log_to_phy(st, idx);
+                const bcm59121_port_telem_t *pt = &st->port_telem[phy];
+                tx[3u + i] = (uint8_t)((st->port_cfg[phy].poe_plus ? 0x80u : 0x00u) |
                                        ((pt->detected_class & 0x07u) << 4) |
                                        (pt->status & 0x07u));
             }

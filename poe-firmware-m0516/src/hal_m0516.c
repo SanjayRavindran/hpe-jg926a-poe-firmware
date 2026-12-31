@@ -9,7 +9,7 @@ static constexpr uint32_t SPI_WAIT_LIMIT   = 10000u;
 
 static volatile uint32_t g_ms_ticks;
 
-static constexpr size_t UART_RX_BUF_SIZE   = 64u;
+static constexpr size_t UART_RX_BUF_SIZE   = 256u;
 static volatile uint8_t g_uart_rx_buf[UART_RX_BUF_SIZE];
 static volatile uint8_t g_uart_rx_head;
 static volatile uint8_t g_uart_rx_tail;

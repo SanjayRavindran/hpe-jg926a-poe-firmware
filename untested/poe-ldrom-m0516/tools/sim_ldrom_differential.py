@@ -78,15 +78,23 @@ class LDROMM0516:
         self.hxt_ok = hxt_ok
 
         self.clk_pwrcon = 0
+        self.clk_ahbclk = 0x05  # DS_M051 reset value (ISP_EN bit 2 = 1)
         self.clk_apbclk = 0
         self.clk_clksel0 = 0
         self.clk_clksel1 = 0
         self.clk_clkdiv = 0
+        self.clk_pllcon = 0x0005C22E  # DS_M051 PLLCON reset value (NOT CLKSTATUS!)
         self.sys_regwrprot = 0
+        self.unlock_step = 0
+        self.reg_unlocked = False
         self.sys_rstsrc = 0
         self.sys_iprstc2 = 0
+        self.sys_bodcr = 0x00000010
+        self.sys_porcr = 0
         self.sys_p1_mfp = 0
-        self.wdt_wtcr = 0
+        self.p2_pmd = 0xFFFFFFFF
+        self.p25_dout = 1
+        self.wdt_wtcr = 0x0700
         self.fmc_ispcon = 0x03
         self.fmc_ispadr = 0
         self.fmc_ispdat = 0
@@ -121,6 +129,8 @@ class LDROMM0516:
         sp = struct.unpack_from("<I", ldrom_bytes, 0)[0]
         pc = struct.unpack_from("<I", ldrom_bytes, 4)[0]
         self.systick_vec = struct.unpack_from("<I", ldrom_bytes, 15 * 4)[0]
+        self.bod_vec = struct.unpack_from("<I", ldrom_bytes, 16 * 4)[0]
+        self.wdt_vec = struct.unpack_from("<I", ldrom_bytes, 17 * 4)[0]
         self.uart1_vec = struct.unpack_from("<I", ldrom_bytes, 29 * 4)[0]
         self.uc.reg_write(UC_ARM_REG_SP, sp)
         self.uc.reg_write(UC_ARM_REG_PC, pc | 1)
@@ -167,11 +177,20 @@ class LDROMM0516:
     def _on_read(self, uc: Uc, access, addr: int, size: int, value: int, user_data) -> None:
         val = 0
         if addr == 0x50000100:
-            val = 1 if self.sys_regwrprot == 0x88 else 0
+            val = 1 if self.reg_unlocked else 0
         elif addr == 0x50000200:
             val = self.clk_pwrcon
+        elif addr == 0x50000204:
+            val = self.clk_ahbclk
         elif addr == 0x50000208:
             val = self.clk_apbclk
+        elif addr == 0x5000020C:
+            # DS_M051 §5.3.4 CLKSTATUS: bit0=XTL12M_STB, bit3=OSC10K_STB, bit4=OSC22M_STB
+            val = 0x08
+            if self.clk_pwrcon & 0x04:
+                val |= 0x10
+            if self.hxt_ok and (self.clk_pwrcon & 0x01):
+                val |= 0x01
         elif addr == 0x50000210:
             val = self.clk_clksel0
         elif addr == 0x50000214:
@@ -179,11 +198,21 @@ class LDROMM0516:
         elif addr == 0x50000218:
             val = self.clk_clkdiv
         elif addr == 0x50000220:
-            val = 0x1C | (0x01 if self.hxt_ok else 0x00)
+            val = self.clk_pllcon
+        elif addr == 0x50000018:
+            val = self.sys_bodcr
+        elif addr == 0x50000024:
+            val = self.sys_porcr
         elif addr == 0x50000034:
             val = self.sys_p1_mfp
         elif addr == 0x5000000C:
             val = self.sys_iprstc2
+        elif addr == 0x50004080:
+            val = self.p2_pmd
+        elif addr == 0x50004254:
+            val = self.p25_dout
+        elif addr == 0x40004000:
+            val = self.wdt_wtcr
         elif addr == 0x50004088 or addr == 0x5000425C:  # P2.7 = 1 selects UART1 in OEM LDROM
             val = 1 if addr == 0x5000425C else 0xFF
         elif addr == 0x5000C000:
@@ -218,27 +247,66 @@ class LDROMM0516:
 
     def _on_write(self, uc: Uc, access, addr: int, size: int, value: int, user_data) -> None:
         if addr == 0x50000100:
-            self.sys_regwrprot = value & 0xFF
+            b = value & 0xFF
+            self.sys_regwrprot = b
+            if b == 0x59:
+                self.unlock_step = 1
+                self.reg_unlocked = False
+            elif b == 0x16 and self.unlock_step == 1:
+                self.unlock_step = 2
+            elif b == 0x88 and self.unlock_step == 2:
+                self.unlock_step = 3
+                self.reg_unlocked = True
+            else:
+                self.unlock_step = 0
+                self.reg_unlocked = False
         elif addr == 0x50000004:
             self.sys_rstsrc = value
         elif addr == 0x5000000C:
             self.sys_iprstc2 = value
+        elif addr == 0x50000018:
+            if self.reg_unlocked:
+                if value & 0x10:
+                    self.sys_bodcr &= ~0x10
+                self.sys_bodcr = (self.sys_bodcr & 0x10) | (value & ~0x10)
+        elif addr == 0x50000024:
+            if self.reg_unlocked:
+                self.sys_porcr = value & 0xFFFF
         elif addr == 0x50000034:
             self.sys_p1_mfp = value
+        elif addr == 0x50004080:
+            self.p2_pmd = value
+        elif addr == 0x50004254:
+            self.p25_dout = value & 1
         elif addr == 0x50000200:
-            self.clk_pwrcon = value
+            if self.reg_unlocked:
+                self.clk_pwrcon = value
+        elif addr == 0x50000204:
+            if self.reg_unlocked:
+                self.clk_ahbclk = value
         elif addr == 0x50000208:
             self.clk_apbclk = value
         elif addr == 0x50000210:
-            self.clk_clksel0 = value
+            if self.reg_unlocked:
+                self.clk_clksel0 = value
         elif addr == 0x50000214:
             self.clk_clksel1 = value
         elif addr == 0x50000218:
             self.clk_clkdiv = value
+        elif addr == 0x50000220:
+            if self.reg_unlocked:
+                self.clk_pllcon = value
         elif addr == 0x40004000:
-            self.wdt_wtcr = value
+            if self.reg_unlocked:
+                if value & 0x08:
+                    self.wdt_wtcr &= ~0x08
+                self.wdt_wtcr = (self.wdt_wtcr & 0x08) | (value & ~0x09)
+        elif addr == 0xE000E180:
+            self.nvic_iser &= ~value
         elif addr == 0x5000C000:
-            self.fmc_ispcon = value & ~0x40
+            # FMC_ISPCON is write-protected by SYS_REGWRPROT (DS_M051 §5.4.7)
+            if self.reg_unlocked and (self.clk_ahbclk & 4):
+                self.fmc_ispcon = value & ~0x40
         elif addr == 0x5000C004:
             self.fmc_ispadr = value
         elif addr == 0x5000C008:
@@ -246,7 +314,8 @@ class LDROMM0516:
         elif addr == 0x5000C00C:
             self.fmc_ispcmd = value
         elif addr == 0x5000C010:
-            if value & 1:
+            # FMC_ISPTRG is write-protected by SYS_REGWRPROT and requires ISPEN & ISP_EN!
+            if (value & 1) and self.reg_unlocked and (self.clk_ahbclk & 4) and (self.fmc_ispcon & 1):
                 self._fmc_exec()
             self.fmc_isptrg = 0
         elif addr == 0x40150000:
@@ -312,9 +381,9 @@ class LDROMM0516:
             if (self.uart1_ier & 2) and len(self.uart1_tx) < 12:
                 self.run_irq(self.uart1_vec, count=20_000)
             if len(self.uart1_tx) >= 12:
-                # Let deferred action run after TX reply (E0 40 runs 40 KiB CRC ~6M instrs)
-                defer_iters = 100 if data[:2] == b"\xE0\x40" else 8
-                defer_count = 200_000 if data[:2] == b"\xE0\x40" else 100_000
+                # Let deferred action run after TX reply (E0 40 / 0x09 runs 40 KiB CRC ~6M instrs)
+                defer_iters = 100 if (data[:2] == b"\xE0\x40" or data[:1] == b"\x09") else 8
+                defer_count = 200_000 if (data[:2] == b"\xE0\x40" or data[:1] == b"\x09") else 100_000
                 for _ in range(defer_iters):
                     if self.sysreset_hit:
                         break
@@ -341,12 +410,12 @@ def run_pty_flash_test(clean_ldrom: bytes, track_b: bytes) -> None:
         "--i-understand-this-erases-aprom",
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    deadline = time.monotonic() + 90.0
+    deadline = time.monotonic() + 120.0
     buf = bytearray()
     while proc.poll() is None and time.monotonic() < deadline:
         rlist, _, _ = select.select([master], [], [], 0.005)
         if rlist:
-            chunk = os.read(master, 8192)
+            chunk = os.read(master, 64)
             if chunk:
                 buf.extend(chunk)
         while buf:
@@ -409,13 +478,18 @@ def main() -> int:
     print("  Real LDROM v17.1  vs  Clean-Room C23 LDROM (m0516lde1_ldrom)")
     print("=================================================================")
 
+    tb_crc = struct.unpack_from(">H", track_b, 0x9FFE)[0]
     # S1: Valid Track B boot
     for label, img in (("OEM v17.1", oem), ("Clean C23", clean)):
         m = LDROMM0516(img, track_b)
         m.boot()
         assert m.sysreset_hit and (m.fmc_ispcon & 2) == 0 and m.scb_aircr == 0x05FA0004
         assert m.aprom_erases == 0
-    print("  S1 Valid Track B (CRC=0xfe16) boot   : PASS (both BS=0, AIRCR=0x05fa0004, erases=0)")
+        if label == "Clean C23":
+            assert m.sys_porcr == 0x5AA5, f"PORCR not set: 0x{m.sys_porcr:04x}"
+            assert (m.clk_clksel0 & 0x3F) == (2 << 3), f"STCLK_S not HXT/2: 0x{m.clk_clksel0:08x}"
+            assert m.p25_dout == 1 and ((m.p2_pmd >> 10) & 3) == 1, "P2.5 PSE_RESET# not held high!"
+    print(f"  S1 Valid Track B (CRC=0x{tb_crc:04x}) boot   : PASS (both BS=0, AIRCR=0x05fa0004, PORCR=0x5aa5, STCLK=HXT/2)")
 
     # S2: CONFIG0 CBS=11 -> CBS=01 (Clean C23 preserves CONFIG1)
     for label, img in (("OEM v17.1", oem), ("Clean C23", clean)):
@@ -473,19 +547,30 @@ def main() -> int:
             # OEM v17.1 triggers SYSRESETREQ without draining TE_FLAG first
             assert rep[:1] == b"\x09", f"{label} 0x09 mismatch: {rep.hex(' ')}"
         assert m.sysreset_hit and m.aprom_erases == erases_before
-    print(f"  S6 0x09 safe exit (no extra erase)   : PASS ({EXP_09.hex(' ')})")
+        assert (m.fmc_ispcon & 2) == 2, f"{label} 0x09 cleared BS=0 into erased APROM!"
+    print(f"  S6 0x09 safe exit (BS=1 on erased)   : PASS ({EXP_09.hex(' ')})")
 
     # S7: Full end-to-end 683-chunk poe_tool_host PTY flash into Clean-Room LDROM
     run_pty_flash_test(clean, track_b)
 
-    # S8: Dead 12 MHz HXT crystal -> HIRC fallback UART1 Mode 2
+    # S8: Dead 12 MHz HXT crystal -> HIRC fallback UART1 Mode 2 + BOD/WDT IRQ safety
     m8 = LDROMM0516(clean, track_b, iap_flag=0xDEADBEEF, hxt_ok=False)
     m8.boot()
     exp_baud = (3 << 28) | ((22_118_400 // 19200) - 2)
     assert m8.uart1_baud == exp_baud, f"Bad HIRC BAUD: 0x{m8.uart1_baud:08x} != 0x{exp_baud:08x}"
+    m8.sys_bodcr |= 0x10
+    m8.run_irq(m8.bod_vec, count=5_000)
+    assert (m8.sys_bodcr & 0x10) == 0 and not m8.reg_unlocked, "BOD_IRQHandler failed to clear BOD_INTF!"
+    m8.wdt_wtcr |= 0x08
+    m8.run_irq(m8.wdt_vec, count=5_000)
+    assert (m8.wdt_wtcr & 0x08) == 0 and not m8.reg_unlocked, "WDT_IRQHandler failed to clear WTIF!"
     assert m8.send_and_recv(mkframe12(0x20)) == EXP_AF
-    assert m8.send_and_recv(mkframe12(0x09)) == EXP_09 and m8.sysreset_hit
-    print(f"  S8 Dead HXT -> HIRC UART1 fallback   : PASS (BAUD=0x{m8.uart1_baud:08x}, 0x20/0x09 OK)")
+    # Verify oversized >64B E0 80 burst and 3B malformed E0 40 are rejected with 0xFE
+    rep_ovf = m8.send_and_recv(b"\xE0\x80\x00\x00" + b"\xAA" * 64)
+    assert rep_ovf[0] == 0xFE and m8.aprom[0:4] == b"\xFF\xFF\xFF\xFF", f"Oversized E0 80 not rejected: {rep_ovf.hex(' ')}"
+    assert m8.send_and_recv(b"\xE0\x40\x00")[0] == 0xFE, "Malformed 3B E0 40 not rejected!"
+    assert m8.send_and_recv(mkframe12(0x09)) == EXP_09 and m8.sysreset_hit and (m8.fmc_ispcon & 2) == 2
+    print(f"  S8 Dead HXT -> HIRC + >64B reject    : PASS (BAUD=0x{m8.uart1_baud:08x}, 0x20/0xFE/0x09 OK)")
 
     print("\n=================================================================")
     print("ALL 8/8 CLEAN-ROOM LDROM DIFFERENTIAL SCENARIOS PASSED")

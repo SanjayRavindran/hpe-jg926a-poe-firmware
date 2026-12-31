@@ -48,5 +48,5 @@ SECTIONS
         _ebss = .;
     } > SRAM
 
-    ASSERT(_ebss <= _estack - 0x100, "SRAM overflow: insufficient stack margin")
+    ASSERT(_ebss <= _estack - 0x200, "SRAM overflow: insufficient stack margin")
 }

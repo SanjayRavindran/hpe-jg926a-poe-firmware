@@ -24,6 +24,7 @@ typedef struct {
     bool (*fmc_erase_page)(uint32_t addr);
     void (*fmc_cfg_enable)(bool enable);
     void (*reboot_aprom)(void);
+    void (*reboot_ldrom)(void);
 } ldrom_hal_t;
 
 typedef struct {

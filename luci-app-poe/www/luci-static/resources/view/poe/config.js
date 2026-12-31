@@ -56,9 +56,11 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.ListValue, 'priority', _('Priority'));
-		o.value('0', _('Critical'));
-		o.value('1', _('High'));
-		o.value('2', _('Low'));
+		o.value('3', _('Critical (3)'));
+		o.value('2', _('High (2)'));
+		o.value('1', _('Normal (1)'));
+		o.value('0', _('Low (0)'));
+		o.default = '2';
 		o.editable = true;
 		o.rmempty = false;
 

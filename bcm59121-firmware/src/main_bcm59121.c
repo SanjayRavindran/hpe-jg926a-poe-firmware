@@ -11,11 +11,14 @@ extern uint32_t g_otp_mirror[30];
 static bcm_state_t g_state;
 static volatile uint8_t  g_bsc_rx_flag;
 static volatile uint8_t  g_bsc_rx_idx;
+static volatile uint8_t  g_bsc_rx_len;
 static volatile uint8_t  g_bsc_tx_idx;
 static volatile uint8_t  g_bsc_tx_len;
 static volatile uint8_t  g_bsc_tx_active;
+static volatile uint8_t  g_tx_events_unread[BCM_PORTS];
 static uint8_t g_bsc_rx_buf[BCM_BSC_BUF_MAX];
 static uint8_t g_bsc_tx_buf[BCM_BSC_BUF_MAX];
+static uint8_t g_cfg_snap[BCM_CFG_LEN];
 static uint32_t g_otp_word1;
 static uint32_t g_otp_word30;
 static int8_t   g_port_trim_base[BCM_PORTS];
@@ -42,11 +45,14 @@ static void hw_set_fet(uint8_t port, uint8_t on, uint8_t four_pair)
         val |= FET_EN_BIT;
         if (four_pair != 0u) {
             val |= FET_4PAIR_BIT;
+            ILIM_PORT_CTRL(port) |= 0x80u; /* 0x5e42: 2x PoE+ current-sense shunt range */
         } else {
             val &= ~FET_4PAIR_BIT;
+            ILIM_PORT_CTRL(port) &= ~0x80u;
         }
     } else {
         val &= ~(FET_EN_BIT | FET_4PAIR_BIT);
+        ILIM_PORT_CTRL(port) &= ~0x80u;
     }
     FET_PORT_CTRL(port) = val;
 }
@@ -69,9 +75,11 @@ static void hw_set_disc_mode(uint8_t port, uint8_t mode)
     DISC_PORT_CTRL(port) = val;
 }
 
-static void hw_set_class_pulse(uint8_t bank, uint8_t port, uint8_t on)
+static void hw_set_class_pulse(uint8_t bank, uint8_t port, uint8_t mode)
 {
-    CLASS_BANK_CTRL(bank) = (on != 0u) ? ((((uint32_t)(port & 3u)) << 2u) | 1u) : 0u;
+    /* Exact 3-mode register encoding from stock 0x7340.c:
+     *   mode 0 = off (0 V), mode 1 = class pulse (15.5-20.5 V), mode 2 = mark (7-10 V) */
+    CLASS_BANK_CTRL(bank) = (((uint32_t)(port & 3u)) << 2u) | (uint32_t)(mode & 3u);
 }
 
 static void hw_set_pbank_mode(uint8_t sw_mode, uint8_t bank)
@@ -142,7 +150,13 @@ static uint16_t hw_read_temp_raw(uint8_t port)
 
 static uint16_t hw_read_class_raw(uint8_t port)
 {
-    return (uint16_t)(ADC_RAW_V(port) & 0xFFFFu);
+    /* Exact stock 0x7340.c (caseD_30..3b / caseD_6f..7a):
+     *   bit 7 of CLASS_BANK_CTRL(bank) signals hardware class overcurrent (>51 mA -> 0xFFFF -> Class 7);
+     *   otherwise use 12-bit OTP-calibrated mode_i==3 current (ADC_COMP_I / g_state.i_raw). */
+    if ((CLASS_BANK_CTRL(port >> 2u) & 0x80u) != 0u) {
+        return 0xFFFFu;
+    }
+    return g_state.i_raw[port];
 }
 
 static void hw_start_detect(uint8_t port)
@@ -272,9 +286,13 @@ static void bsc_init(void)
     BSC_IRQ_CLR   = 0u;
     g_bsc_rx_flag = 0u;
     g_bsc_rx_idx  = 0u;
+    g_bsc_rx_len  = 0u;
     g_bsc_tx_idx  = 0u;
     g_bsc_tx_len  = 0u;
     g_bsc_tx_active = 0u;
+    for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
+        g_tx_events_unread[p] = 0u;
+    }
 
     /* Dynamic 7-bit slave address from SYS_ADDR_STRAP (0x4000F010) */
     BSC_ADDR = (((SYS_ADDR_STRAP & 0x1FFFu) >> 8u) + 0x20u) * 2u;
@@ -346,18 +364,30 @@ void IRQ0_BSC_Handler(void)
             break;
         case 0xA0u:
             if (g_bsc_tx_active == 0u && g_bsc_rx_idx > 0u) {
+                g_bsc_rx_len  = g_bsc_rx_idx;
                 g_bsc_rx_flag = 1u;
             }
             g_bsc_rx_idx = 0u;
             break;
         case 0xA8u:
+            if (g_bsc_tx_active == 0u && g_bsc_rx_idx > 0u) {
+                g_bsc_rx_len  = g_bsc_rx_idx;
+                g_bsc_rx_flag = 1u;
+                g_bsc_rx_idx  = 0u;
+            }
             g_bsc_tx_active = 1u;
             g_bsc_tx_idx    = 0u;
             g_bsc_tx_len    = (uint8_t)BCM_BSC_BUF_MAX;
             [[fallthrough]];
         case 0xB8u:
             if (g_bsc_tx_idx < g_bsc_tx_len) {
-                BSC_DATA = g_bsc_tx_buf[g_bsc_tx_idx++];
+                const uint8_t idx = g_bsc_tx_idx++;
+                BSC_DATA = g_bsc_tx_buf[idx];
+                const uint8_t ev_i = (uint8_t)(idx - 0x83u);
+                if (ev_i < BCM_PORTS) {
+                    g_tx_events_unread[ev_i] = 0u;
+                    g_bsc_tx_buf[idx]        = 0u;
+                }
                 if (g_bsc_tx_idx == g_bsc_tx_len) {
                     g_bsc_tx_len = 0u;
                 }
@@ -372,8 +402,9 @@ void IRQ0_BSC_Handler(void)
         case 0xC0u:
         case 0xC8u:
         case 0xD0u:
-            g_bsc_tx_len = 0u;
-            g_bsc_tx_idx = 0u;
+            g_bsc_tx_active = 0u;
+            g_bsc_tx_len    = 0u;
+            g_bsc_tx_idx    = 0u;
             break;
         default:
             break;
@@ -464,9 +495,33 @@ void IRQ2_ADC_Handler(void)
             bcm_rc_sample_feed(&g_state, p, (uint16_t)comp_v);
         }
 
-        /* Preserve base trim byte */
+        /* Dynamic inrush voltage-droop trim loop matching stock 0x4a06.c (lines 113-138) */
         g_port_trim_curr[p] = g_port_trim_base[p];
-        (void)g_port_v_trim_adj[p];
+        uint8_t next_trim_cnt = 0u;
+        if (g_state.cb[p].inrush_trim_cnt != 0u) {
+            const uint32_t fctrl = FET_PORT_CTRL(p);
+            if ((fctrl & FET_RAMP_DONE) == 0u) {
+                int32_t v_droop = v48 - comp_v;
+                if (v_droop < 0) {
+                    v_droop = -v_droop;
+                }
+                if (v_droop > 0x1A3) {
+                    v_droop = 0x1A3;
+                }
+                next_trim_cnt = (uint8_t)(g_state.cb[p].inrush_trim_cnt + 1u);
+                const int16_t v_adj = (int16_t)g_port_v_trim_adj[p];
+                if (next_trim_cnt > 6u && v_droop > 0x145 && v_adj != 0) {
+                    const int32_t delta = ((int32_t)(next_trim_cnt - 6u) * (v_droop - 0x145)) /
+                                          (int32_t)v_adj;
+                    g_port_trim_curr[p] = (int8_t)((int32_t)g_port_trim_base[p] + delta);
+                }
+                if (next_trim_cnt > 0u && v_droop < 0x0F) {
+                    next_trim_cnt = 0u;
+                    FET_PORT_CTRL(p) = fctrl | FET_RAMP_DONE;
+                }
+            }
+        }
+        g_state.cb[p].inrush_trim_cnt = next_trim_cnt;
 
         /* Per-port current calibration + V48 droop + hot-knee (0x4a06) */
         int32_t comp_i = 0;
@@ -548,11 +603,30 @@ int main(void)
 
     for (;;) {
         if (g_bsc_rx_flag != 0u) {
+            __asm__ volatile ("cpsid i" ::: "memory");
             g_bsc_rx_flag = 0u;
-            if (g_bsc_rx_buf[0] == BCM_CFG_CMD) {
-                bcm_apply_config_26(&g_state, g_bsc_rx_buf, BCM_CFG_LEN);
+            const uint8_t rx_len = g_bsc_rx_len;
+            const uint8_t rx_cmd = g_bsc_rx_buf[0];
+            if (rx_cmd == BCM_CFG_CMD && rx_len >= BCM_CFG_LEN) {
+                for (size_t i = 0u; i < BCM_CFG_LEN; ++i) {
+                    g_cfg_snap[i] = g_bsc_rx_buf[i];
+                }
             }
-            bcm_pack_telemetry_69(&g_state, g_bsc_tx_buf);
+            __asm__ volatile ("cpsie i" ::: "memory");
+
+            if (rx_cmd == BCM_CFG_CMD && rx_len >= BCM_CFG_LEN) {
+                bcm_apply_config_26(&g_state, g_cfg_snap, BCM_CFG_LEN);
+            }
+            if (g_bsc_tx_active == 0u) {
+                bcm_pack_telemetry_69(&g_state, g_bsc_tx_buf);
+                __asm__ volatile ("cpsid i" ::: "memory");
+                for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
+                    const uint8_t merged = (uint8_t)(g_tx_events_unread[p] | g_bsc_tx_buf[0x83u + p]);
+                    g_tx_events_unread[p]    = merged;
+                    g_bsc_tx_buf[0x83u + p] = merged;
+                }
+                __asm__ volatile ("cpsie i" ::: "memory");
+            }
         }
         bcm_fsm_step(&g_state);
     }

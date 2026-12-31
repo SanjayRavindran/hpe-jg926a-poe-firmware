@@ -40,29 +40,59 @@ static void set_pse_status(bcm_state_t *st, uint8_t port, uint8_t code)
     st->status[port].s[3] = (uint8_t)((st->status[port].s[3] & 0xF8u) | (code & 7u));
 }
 
+static inline void bcm_compiler_barrier(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile ("" ::: "memory");
+#endif
+}
+
+static inline void bcm_irq_disable(void)
+{
+#if defined(__arm__) || defined(__thumb__)
+    __asm__ volatile ("cpsid i" ::: "memory");
+#endif
+}
+
+static inline void bcm_irq_enable(void)
+{
+#if defined(__arm__) || defined(__thumb__)
+    __asm__ volatile ("cpsie i" ::: "memory");
+#endif
+}
+
 static void fet_ctrl(bcm_state_t *st, uint8_t port, uint8_t on, uint8_t four_pair)
 {
     if (st->ops != nullptr && st->ops->set_fet != nullptr) {
         st->ops->set_fet(port, on, four_pair);
     }
     if (on != 0u) {
-        st->status[port].s[1] |= 0x08u;
+        st->cb[port].inrush_trim_cnt = 1u;
+        st->status[port].s[1] = (uint8_t)((st->status[port].s[1] & (uint8_t)~0x02u) | 0x08u);
         if (four_pair != 0u) {
             st->status[port].s[1] |= 0x04u;
         }
     } else {
-        st->status[port].s[1] &= (uint8_t)~0x0Cu;
+        st->cb[port].inrush_trim_cnt = 0u;
+        st->status[port].s[1] &= (uint8_t)~0x0Eu;
     }
 }
 
 static void arm_timer(bcm_port_cb_t *cb, uint8_t slot, uint8_t ticks, uint16_t ev_mask)
 {
+    /* Disarm counter before updating mask so SysTick ISR never fires with stale mask */
     if (slot == 1u) {
-        cb->timer1 = ticks;
+        cb->timer1 = 0u;
+        bcm_compiler_barrier();
         cb->timer1_mask = ev_mask;
+        bcm_compiler_barrier();
+        cb->timer1 = ticks;
     } else {
-        cb->timer2 = ticks;
+        cb->timer2 = 0u;
+        bcm_compiler_barrier();
         cb->timer2_mask = ev_mask;
+        bcm_compiler_barrier();
+        cb->timer2 = ticks;
     }
 }
 
@@ -125,7 +155,7 @@ static void enter_searching(bcm_state_t *st, uint8_t port)
     } else {
         fet_ctrl(st, port, 0u, 0u);
     }
-    st->status[port].s[1] &= (uint8_t)~0x0Cu;
+    st->status[port].s[1] &= (uint8_t)~0x0Eu;
     st->status[port].s[0] = (uint8_t)((st->status[port].s[0] & 0xC0u) | 0x01u);
     st->status[port].s[2] = (uint8_t)((st->status[port].s[2] & 0xF0u) | 0x30u);
     set_pse_status(st, port, BCM_ST_SEARCHING);
@@ -143,8 +173,21 @@ static void enter_searching(bcm_state_t *st, uint8_t port)
 static void start_inrush(bcm_state_t *st, uint8_t port)
 {
     bcm_port_cb_t *cb = &st->cb[port];
-    fet_ctrl(st, port, 1u, st->cfg[port].four_pair_en);
-    cb->ilim_reg = bcm_calc_ilim_reg(st, port);
+    /* Exact Stock 0x6080 -> 0x5e5a PoE+ high-power gate:
+     * sets FET bit 2, ILIM 2x shunt bit 7, s[1] |= 0x80, and k_4pair_ilim[gmode] */
+    const uint8_t two_ev_ok = (uint8_t)(st->cfg[port].class_en == 0u ||
+                                        (cb->class1 == 4u && cb->class2 == 4u));
+    const uint8_t hi_pwr = (uint8_t)(bcm_is_high_power_mode(st, port) != 0u &&
+                                     st->cfg[port].poe_mode >= 2u &&
+                                     two_ev_ok != 0u);
+    fet_ctrl(st, port, 1u, (uint8_t)(hi_pwr != 0u || st->cfg[port].four_pair_en != 0u));
+    if (hi_pwr != 0u) {
+        st->status[port].s[1] |= 0x80u;
+        cb->ilim_reg = k_4pair_ilim[st->global_limit_mode & 3u];
+    } else {
+        st->status[port].s[1] &= 0x7Fu;
+        cb->ilim_reg = 0xD4u;
+    }
     if (st->ops != nullptr && st->ops->set_ilim != nullptr) {
         st->ops->set_ilim(port, cb->ilim_reg);
     }
@@ -157,12 +200,14 @@ static void start_inrush(bcm_state_t *st, uint8_t port)
 static void enter_power_request(bcm_state_t *st, uint8_t port)
 {
     st->port_events[port] |= BCM_HEV_CLASS_REQ;
-    /* Exact Stock 0x61ce auto-powerup: b0 bit 2 (field1) or global_flags bit 0 */
-    if ((st->cfg[port].field1 != 0u) || ((st->global_flags & 0x01u) != 0u)) {
+    /* Exact Stock 0x61ce / 0x74ce auto-powerup or pre-granted action_flags bit 0 */
+    if ((st->cfg[port].field1 != 0u) || ((st->global_flags & 0x01u) != 0u) ||
+        ((st->cb[port].last_action & 0x01u) != 0u)) {
         start_inrush(st, port);
         return;
     }
     st->cb[port].fsm_state = FSM_POWER_REQUEST;
+    st->status[port].s[1] |= 0x02u; /* Exact Stock 0x54f2 power-request flag for M0516 0x1d58 */
     set_pse_status(st, port, BCM_ST_REQUESTING);
     /* Exact Stock 0x6182 2.48 s (0xF8 * 10 ms) grant timeout backoff */
     arm_timer(&st->cb[port], 2u, 248u, BCM_EV_GRANT_TO);
@@ -225,10 +270,13 @@ void bcm_soft_reset_port(bcm_state_t *st, uint8_t port)
     }
     fet_ctrl(st, port, 0u, 0u);
     st->status[port].s[0] = 0x00u;
-    st->status[port].s[1] &= 0x80u;
+    st->status[port].s[1] = 0x00u;
     st->cb[port].timer1 = 0u;
     st->cb[port].timer2 = 0u;
+    bcm_compiler_barrier();
     st->cb[port].hw_events = 0u;
+    st->cb[port].pending   = 0u;
+    bcm_compiler_barrier();
     st->cb[port].detected_class = 0u;
     st->cb[port].class1 = 0u;
     st->cb[port].class2 = 0u;
@@ -333,7 +381,11 @@ void bcm_apply_config_26(bcm_state_t *st, const uint8_t *rx, size_t len)
                 if (st->ops != nullptr && st->ops->set_disc_mode != nullptr) {
                     st->ops->set_disc_mode(p, st->cfg[p].poe_mode);
                 }
-                start_hw_detect(st, p);
+                if ((st->shed_masks_cfg[p] & k_pbank_mask[st->power_bank & 0x0Fu]) != 0u) {
+                    arm_timer(&st->cb[p], 1u, 50u, BCM_EV_TRIG);
+                } else {
+                    start_hw_detect(st, p);
+                }
             }
         }
 
@@ -489,11 +541,28 @@ void bcm_systick_10ms(bcm_state_t *st)
             }
         }
     }
-    for (uint8_t b = 0u; b < 2u; ++b) {
-        if (st->cbank[b].timer > 0u) {
-            st->cbank[b].timer--;
-        }
+}
+
+static void bcm_class_finish(bcm_state_t *st, uint8_t b, bcm_class_bank_t *cb)
+{
+    const uint8_t p = cb->active_port;
+    if (st->ops != nullptr && st->ops->set_class_pulse != nullptr) {
+        st->ops->set_class_pulse(b, p, 0u);
     }
+    const uint8_t cls = (cb->class1 == 7u || cb->class2 == 7u) ? 7u : cb->class1;
+    st->cb[p].class1 = cb->class1;
+    st->cb[p].class2 = cb->class2;
+    st->cb[p].detected_class = cls;
+    /* Exact Stock 0x7714..0x7724: preserve s[0][7:6] & s[0][2:0], insert cls in s[0][5:3] */
+    st->status[p].s[0] = (uint8_t)((st->status[p].s[0] & 0xC7u) | ((cls & 7u) << 3u));
+    if (cls == 7u) {
+        st->port_events[p] |= BCM_HEV_CLASS_INV;
+    }
+    bcm_irq_disable();
+    st->cb[p].hw_events |= BCM_EV_CLASS_DONE;
+    st->cb[p].pending = 1u;
+    bcm_irq_enable();
+    cb->state = 0u;
 }
 
 void bcm_class_step(bcm_state_t *st)
@@ -514,7 +583,7 @@ void bcm_class_step(bcm_state_t *st)
                     cb->active_port = p;
                     cb->pending_mask &= (uint8_t)(~(1u << i));
                     if (st->ops != nullptr && st->ops->set_class_pulse != nullptr) {
-                        st->ops->set_class_pulse(b, p, 1u);
+                        st->ops->set_class_pulse(b, p, 1u); /* Mode 1: 18 V Class Event 1 */
                     }
                     cb->timer = 15u; /* 150 ms Event 1 */
                     cb->state = 1u;
@@ -528,18 +597,24 @@ void bcm_class_step(bcm_state_t *st)
             const uint16_t raw = (st->ops != nullptr && st->ops->read_class_raw != nullptr)
                                  ? st->ops->read_class_raw(p) : 0u;
             cb->class1 = bcm_classify_current(raw);
-            if (cb->class1 >= 4u && cb->class1 != 7u && st->cfg[p].poe_mode >= 2u) {
-                cb->timer = 12u; /* +120 ms = 270 ms mark */
+            const uint8_t two_ev_en = (uint8_t)(
+                (st->cfg[p].poe_mode >= 2u && st->cfg[p].pair_mode >= 2u) ||
+                (st->cfg[p].four_pair_en != 0u));
+            if (cb->class1 >= 4u && cb->class1 != 7u && two_ev_en != 0u) {
+                if (st->ops != nullptr && st->ops->set_class_pulse != nullptr) {
+                    st->ops->set_class_pulse(b, p, 2u); /* Mode 2: 7-10 V Mark 1 (0x7340) */
+                }
+                cb->timer = 12u; /* +120 ms = 270 ms Mark 1 */
                 cb->state = 2u;
             } else {
                 cb->class2 = cb->class1;
-                cb->state = 5u;
+                bcm_class_finish(st, b, cb);
             }
             break;
         }
         case 2u: {
             if (st->ops != nullptr && st->ops->set_class_pulse != nullptr) {
-                st->ops->set_class_pulse(b, cb->active_port, 1u);
+                st->ops->set_class_pulse(b, cb->active_port, 1u); /* Mode 1: 18 V Class Event 2 */
             }
             cb->timer = 15u; /* +150 ms = 420 ms Event 2 */
             cb->state = 3u;
@@ -551,37 +626,20 @@ void bcm_class_step(bcm_state_t *st)
                                  ? st->ops->read_class_raw(p) : 0u;
             cb->class2 = bcm_classify_current(raw);
             if (cb->class2 == cb->class1) {
-                cb->timer = 9u; /* +90 ms = 510 ms */
+                if (st->ops != nullptr && st->ops->set_class_pulse != nullptr) {
+                    st->ops->set_class_pulse(b, p, 2u); /* Mode 2: 7-10 V Mark 2 (0x7340) */
+                }
+                cb->timer = 9u; /* +90 ms = 510 ms Mark 2 */
                 cb->state = 4u;
             } else {
-                cb->state = 5u;
+                bcm_class_finish(st, b, cb);
             }
             break;
         }
         case 4u:
-            cb->state = 5u;
+        default:
+            bcm_class_finish(st, b, cb);
             break;
-        default: {
-            const uint8_t p = cb->active_port;
-            if (st->ops != nullptr && st->ops->set_class_pulse != nullptr) {
-                st->ops->set_class_pulse(b, p, 0u);
-            }
-            const uint8_t cls = (cb->class1 == 7u || cb->class2 == 7u) ? 7u : cb->class1;
-            st->cb[p].detected_class = cls;
-            st->status[p].s[0] = (uint8_t)((st->status[p].s[0] & 0x07u) | ((cls & 7u) << 3u));
-            if (cb->class1 == 4u && cb->class2 == 4u) {
-                st->status[p].s[0] |= 0xC0u; /* 2-event PoE+ confirmed */
-            } else {
-                st->status[p].s[0] = (uint8_t)((st->status[p].s[0] & 0x3Fu) | 0x40u);
-            }
-            if (cls == 7u) {
-                st->port_events[p] |= BCM_HEV_CLASS_INV;
-            }
-            st->cb[p].hw_events |= BCM_EV_CLASS_DONE;
-            st->cb[p].pending = 1u;
-            cb->state = 0u;
-            break;
-        }
         }
     }
 }
@@ -616,12 +674,15 @@ void bcm_fsm_step(bcm_state_t *st)
 
     for (uint8_t p = 0u; p < BCM_PORTS; ++p) {
         bcm_port_cb_t *cb = &st->cb[p];
-        if (cb->pending == 0u && cb->hw_events == 0u) {
+        bcm_irq_disable();
+        const uint8_t  pend = cb->pending;
+        const uint16_t ev   = cb->hw_events;
+        cb->pending   = 0u;
+        cb->hw_events = 0u;
+        bcm_irq_enable();
+        if (pend == 0u && ev == 0u) {
             continue;
         }
-        cb->pending = 0u;
-        const uint16_t ev = cb->hw_events;
-        cb->hw_events = 0u;
 
         /* Handle severe fault / short / overload / MPS disconnect */
         if ((ev & (BCM_EV_SHORT_ILIM | BCM_EV_STARTUP_FLT | BCM_EV_OVERLOAD | BCM_EV_THERMAL)) != 0u) {
@@ -651,7 +712,12 @@ void bcm_fsm_step(bcm_state_t *st)
             break;
         case FSM_SEARCHING: {
             if ((ev & BCM_EV_TRIG) != 0u) {
-                start_hw_detect(st, p);
+                if ((st->shed_masks_cfg[p] & k_pbank_mask[st->power_bank & 0x0Fu]) != 0u) {
+                    /* Suppress detect & 18V class pulses while shed on active power bank */
+                    arm_timer(cb, 1u, 50u, BCM_EV_TRIG);
+                } else {
+                    start_hw_detect(st, p);
+                }
             }
             break;
         }
@@ -665,8 +731,8 @@ void bcm_fsm_step(bcm_state_t *st)
                         const uint8_t b = (uint8_t)(p >> 2u);
                         st->cbank[b].pending_mask |= (uint8_t)(1u << (p & 3u));
                         cb->fsm_state = FSM_CLASS_WAIT;
-                        /* 2.20 s watchdog (> 4 x 510 ms worst-case bank queue) */
-                        arm_timer(cb, 2u, 220u, BCM_EV_CLASS_TO);
+                        /* 250 ms watchdog (> 4 x 51 ms worst-case bank queue, matching 0x63be) */
+                        arm_timer(cb, 2u, 25u, BCM_EV_CLASS_TO);
                     } else {
                         enter_power_request(st, p);
                     }
@@ -736,6 +802,7 @@ void bcm_fsm_step(bcm_state_t *st)
                 st->avg[p].avg_cnt  = 0u;
                 st->avg[p].v_acc    = 0u;
                 st->avg[p].i_acc    = 0u;
+                cb->inrush_trim_cnt = 0u;
                 cb->fsm_state = FSM_DELIVERING;
                 set_pse_status(st, p, BCM_ST_DELIVERING);
                 arm_timer(cb, 2u, 2u, BCM_EV_DELIV_TICK); /* 20 ms settle -> 16x boxcar */

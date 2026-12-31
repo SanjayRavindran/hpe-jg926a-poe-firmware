@@ -151,21 +151,34 @@ void ldrom_dispatch_packet(ldrom_ctx_t *ctx,
 
     /* Variable-length IAP commands (no trailing checksum): E0 80 <hi> <lo> <data...>, E0 40 */
     if (rx_len >= 2u && rx[0] == 0xE0u && (rx[1] == 0x80u || rx[1] == 0x40u)) {
-        if (rx[1] == 0x80u && rx_len >= 4u) {
+        if (rx[1] == 0x80u) {
+            if (rx_len < 5u || rx_len > (4u + LDROM_MAX_WRITE_LEN)) {
+                fill_simple12(tx12, 0xFEu);
+                return;
+            }
             uint32_t off = ((uint32_t)rx[2] << 8) | rx[3];
             size_t data_len = rx_len - 4u;
-            if ((off & 3u) == 0u && data_len > 0u && data_len <= LDROM_MAX_WRITE_LEN &&
-                off + data_len <= LDROM_APROM_SIZE) {
-                ctx->write_addr = off;
-                ctx->write_len  = (uint8_t)data_len;
-                for (size_t i = 0u; i < data_len; i++) {
-                    ctx->write_data[i] = rx[4u + i];
-                }
-                ctx->write_pending = 1u;
+            if ((off & 3u) != 0u || off > LDROM_APROM_SIZE ||
+                data_len > (LDROM_APROM_SIZE - off) ||
+                (((data_len & 3u) != 0u) && ((off + data_len) != LDROM_APROM_SIZE))) {
+                fill_simple12(tx12, 0xFEu);
+                return;
             }
-        } else if (rx[1] == 0x40u) {
-            ctx->commit_pending = 1u;
+            ctx->write_addr = off;
+            ctx->write_len  = (uint8_t)data_len;
+            for (size_t i = 0u; i < data_len; i++) {
+                ctx->write_data[i] = rx[4u + i];
+            }
+            ctx->write_pending = 1u;
+            fill_status_af(tx12);
+            return;
         }
+        /* rx[1] == 0x40u: accept both 2-byte (poe_tool) and 12-byte (Comware) commit frames */
+        if (rx_len != 2u && rx_len != LDROM_FRAME_LEN) {
+            fill_simple12(tx12, 0xFEu);
+            return;
+        }
+        ctx->commit_pending = 1u;
         fill_status_af(tx12);
         return;
     }
@@ -222,8 +235,13 @@ void ldrom_exec_deferred(ldrom_ctx_t *ctx)
     }
     if (ctx->exit_pending != 0u) {
         ctx->exit_pending = 0u;
-        if (ctx->hal->reboot_aprom != nullptr) {
-            ctx->hal->reboot_aprom();
+        if (ldrom_verify_aprom(ctx->hal)) {
+            if (ctx->hal->reboot_aprom != nullptr) {
+                ctx->hal->reboot_aprom();
+            }
+        } else if (ctx->hal->reboot_ldrom != nullptr) {
+            /* Match OEM LDROM v17.1 0xf1a..0xf1e: reset into LDROM (BS=1), NEVER erased APROM */
+            ctx->hal->reboot_ldrom();
         }
     }
 }

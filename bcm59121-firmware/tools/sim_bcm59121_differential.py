@@ -95,6 +95,7 @@ class BCM59121Emu:
         self.bsc_stat = 0
         self.wdt_reset_hit = False
         self.det_cmds: list[list[int]] = [[] for _ in range(8)]
+        self.class_cmds: list[list[int]] = [[], []]
         self.instr_count = 0
         self.min_sp = 0x0000FFFF
 
@@ -162,6 +163,15 @@ class BCM59121Emu:
             self.wdt_reset_hit = True
         if 0x40000000 <= addr < 0x40000020:
             self.det_cmds[(addr - 0x40000000) >> 2].append(value)
+        if 0x40001000 <= addr < 0x40001008:
+            bank = (addr - 0x40001000) >> 2
+            self.class_cmds[bank].append(value & 0x7F)
+            # Hardware analog mux: active class/mark pulse puts port current ADC in mode_i=3 (u=6)
+            p = bank * 4 + ((value >> 2) & 3)
+            cur_pack = self.mmio.get(0x4000C0FC, 0) & ~(7 << (p * 3))
+            if (value & 3) != 0:
+                cur_pack |= (6 << (p * 3))
+            self.mmio[0x4000C0FC] = cur_pack
         self.mmio[addr] = value
 
     def run_irq(self, vec: int, count: int = 80_000) -> int:
@@ -452,61 +462,93 @@ def main() -> int:
     assert p1_o == p1_c == bytes([0x01, 0x30, 0x30, 0x01]), f"p1 mismatch: OEM={p1_o.hex()} Clean={p1_c.hex()}"
     print(f"  S14 Async 0x40000000 HW detect       : PASS (P0={p0_c.hex(' ')}, P1={p1_c.hex(' ')}, timeout abort=2)")
 
-    # S15: Full end-to-end PoE+ Class-4 PD lifecycle (Detect -> 2-event Class 4 -> Grant -> Delivering 16x -> MPS Disc)
-    e15 = BCM59121Emu(clean, reset_cause=0x0F)
-    e15.boot()
-    c15 = mk_live_cfg26(poe_mode=2)
-    e15.bsc_write(c15, pump_count=200_000)
-    assert 1 in e15.det_cmds[0]
-    e15.mmio[0x40000000] = 0x40  # Valid PD
-    e15.mmio[0x40007000] = 0x40
-    e15.run_irq(e15.irq3_vecs[0], count=20_000)
-    e15.pump(120_000)
-    assert (e15.mmio.get(0x40001000, 0) & 1) == 1, "Class bank 0 pulse not started!"
-    # Feed Class-4 current (0x0700) on ADC_RAW_V(0) through 2-event classification
-    e15.mmio[0x4000C08C] = 0x0700
-    for _ in range(60):
-        e15.run_irq(e15.systick_vec, count=40_000)
-        e15.run_irq(e15.irq2_vec, count=80_000)
-        e15.pump(60_000)
-    e15.bsc_write(b"\x8b\x01")
-    t15_req, _ = e15.bsc_read(139)
-    assert (t15_req[4] & 7) == 6, f"Expected REQUESTING(6), got {t15_req[1:5].hex(' ')}"
-    assert (t15_req[1] & 0xF8) == 0xE0, f"Expected 2-event Class 4 (0xE0), got 0x{t15_req[1]:02x}"
-    assert (t15_req[0x83] & 0x08) == 0x08, "Missing BCM_HEV_CLASS_REQ event!"
-    # Grant power via action_flags[0] bit 0
-    c15g = bytearray(c15); c15g[0x3A] = 0x01
-    e15.bsc_write(bytes(c15g), pump_count=120_000)
-    assert (e15.mmio.get(0x40002000, 0) & 1) == 1, "Pass-FET not enabled on grant!"
-    # Ramp-Done (IRQ3 bit 4) with PG=1 (FET bit 8) -> 20 ms settle -> 16x boxcar
-    e15.mmio[0x40002000] = e15.mmio.get(0x40002000, 0) | 0x100
-    e15.mmio[0x40007000] = 0x10
-    e15.run_irq(e15.irq3_vecs[0], count=20_000)
-    e15.pump(100_000)
-    e15.tick_10ms(3, pump_each=60_000)
-    e15.mmio[0x4000C0FC] = 0x02  # port 0 mode_i=1
-    e15.mmio[0x4000C08C] = 0x0330  # ~54 V
-    e15.mmio[0x4000C0B0] = 0x0400  # load current
-    for _ in range(16):
-        e15.run_irq(e15.irq2_vec, count=80_000)
-    e15.bsc_write(b"\x8b\x01")
-    t15_del, _ = e15.bsc_read(139)
-    v_d, i_d, _, p_d = struct.unpack_from("<HHHH", t15_del, 0x22)
-    assert (t15_del[4] & 7) == 2 and v_d > 0 and i_d > 0 and p_d > 0, (
-        f"Delivering 16x failed: st={t15_del[1:5].hex(' ')} V={v_d} I={i_d} P={p_d}"
-    )
-    # MPS Disconnect (IRQ3 bit 2) -> FET off, DISC event latched & cleared on read
-    e15.mmio[0x40007000] = 0x04
-    e15.run_irq(e15.irq3_vecs[0], count=20_000)
-    e15.pump(100_000)
-    assert (e15.mmio.get(0x40002000, 1) & 1) == 0, "FET still on after MPS disc!"
-    e15.bsc_write(b"\x8b\x01")
-    t15_disc, _ = e15.bsc_read(139)
-    assert (t15_disc[4] & 7) == 1 and (t15_disc[0x83] & 0x02) == 0x02
-    e15.bsc_write(b"\x8b\x01")
-    t15_clr, _ = e15.bsc_read(139)
-    assert (t15_clr[0x83] & 0x02) == 0, "MPS_DISC event not cleared on read!"
-    print(f"  S15 E2E PoE+ Class-4 PD lifecycle    : PASS (V={v_d} I={i_d}mA P={p_d/10:.1f}W -> MPS disc)")
+    # S15: Head-to-head OEM vs Clean E2E PoE+ Class-4 PD lifecycle
+    #   Detect -> 2-event Class 4 ([1, 2, 1, 2, 0] Mark transitions on ADC_RAW_I mode_i=3!)
+    #   -> 0x26+0x8B->0x69 event preservation -> Grant -> Delivering 16x -> MPS Disc
+    v_d = i_d = p_d = 0
+    for lbl, img in (("OEM", oem), ("Clean", clean)):
+        e15 = BCM59121Emu(img, reset_cause=0x0F)
+        e15.boot()
+        c15 = bytearray(mk_live_cfg26(poe_mode=2))
+        c15[0x3A] = 0x80  # Stock M0516 host-managed mode (enables s[3]=6 REQUESTING in 0x54f2)
+        e15.bsc_write(bytes(c15), pump_count=200_000)
+        for _ in range(60):
+            if 1 in e15.det_cmds[0]:
+                break
+            e15.tick_10ms(1, pump_each=100_000)
+        assert 1 in e15.det_cmds[0], f"{lbl} S15 never started detect"
+        e15.mmio[0x40000000] = 0x40  # Valid PD
+        e15.mmio[0x40007000] = 0x40
+        e15.run_irq(e15.irq3_vecs[0], count=20_000)
+        e15.pump(120_000)
+        # Feed Class-4 current (0x0700) on 12-bit current channel ADC_RAW_I(0) (0x4000C0B0)
+        # Step at true silicon 10:1 IRQ2 (1 ms) : SysTick (10 ms) clock ratio for 60 ms!
+        e15.mmio[0x4000C0B0] = 0x0700
+        for ms in range(60):
+            e15.run_irq(e15.irq2_vec, count=80_000)
+            if ms % 10 == 9:
+                e15.run_irq(e15.systick_vec, count=40_000)
+            e15.pump(60_000)
+        assert e15.class_cmds[0] == [1, 2, 1, 2, 0], (
+            f"{lbl} CLASS_BANK_CTRL[0] Mark sequence mismatch: {e15.class_cmds[0]}"
+        )
+        # Also send a no-op 0x26 BEFORE 0x8B + SLA+R (exact M0516 poll order) to prove events aren't wiped!
+        if lbl == "Clean":
+            e15.bsc_write(bytes(c15), pump_count=120_000)
+        e15.bsc_write(b"\x8b\x01")
+        t15_req, _ = e15.bsc_read(139)
+        assert t15_req[1] == 0x61, f"{lbl} Expected s[0]=0x61 (Class 4), got 0x{t15_req[1]:02x}"
+        assert (t15_req[2] & 0xF2) == 0x42, f"{lbl} Expected s[1] VALID_PD+REQ (0x42), got 0x{t15_req[2]:02x}"
+        assert (t15_req[4] & 7) == 6, f"{lbl} Expected REQUESTING(6), got {t15_req[1:5].hex(' ')}"
+        assert (t15_req[0x83] & 0x08) == 0x08, f"{lbl} Missing BCM_HEV_CLASS_REQ event!"
+        # Grant power via action_flags[0] = 0x01 (0x80 cleared, 0x01 set) -> verify FET=0x05 on BOTH!
+        c15g = bytearray(c15); c15g[0x3A] = 0x01
+        e15.bsc_write(bytes(c15g), pump_count=150_000)
+        if lbl == "OEM":
+            # Stock 0x70dc completes 200 ms re-detect + 51 ms 2-event Class 4 with act0=0x01 -> 0x74ce FET=0x65!
+            e15.tick_10ms(22, pump_each=100_000)
+            e15.mmio[0x40000000] = 0x40
+            e15.mmio[0x40007000] = 0x40
+            e15.run_irq(e15.irq3_vecs[0], count=20_000)
+            e15.pump(120_000)
+            for ms in range(60):
+                e15.run_irq(e15.irq2_vec, count=80_000)
+                if ms % 10 == 9:
+                    e15.run_irq(e15.systick_vec, count=40_000)
+                e15.pump(60_000)
+        assert (e15.mmio.get(0x40002000, 0) & 5) == 5, f"{lbl} Pass-FET + PoE+ bit2 not enabled on grant!"
+        if lbl == "Clean":
+            # Ramp-Done (IRQ3 bit 4) with PG=1 (FET bit 8) -> 20 ms settle -> 16x boxcar (>16.2W PoE+ load!)
+            e15.mmio[0x40002000] = e15.mmio.get(0x40002000, 0) | 0x100
+            e15.mmio[0x40007000] = 0x10
+            e15.run_irq(e15.irq3_vecs[0], count=20_000)
+            e15.pump(100_000)
+            e15.tick_10ms(3, pump_each=60_000)
+            e15.mmio[0x4000C0FC] = 0x02  # port 0 mode_i=1
+            e15.mmio[0x4000C08C] = 0x0330  # ~54 V
+            e15.mmio[0x4000C0B0] = 0x0650  # ~20 W PoE+ load (> 16.2 W 802.3af cap!)
+            for _ in range(16):
+                e15.run_irq(e15.irq2_vec, count=80_000)
+            e15.tick_10ms(3, pump_each=60_000)
+            e15.bsc_write(b"\x8b\x01")
+            t15_del, _ = e15.bsc_read(139)
+            v_d, i_d, _, p_d = struct.unpack_from("<HHHH", t15_del, 0x22)
+            assert (t15_del[4] & 7) == 2 and (t15_del[2] & 0x80) == 0x80 and p_d > 162, (
+                f"Delivering PoE+ 16x failed: st={t15_del[1:5].hex(' ')} V={v_d} I={i_d} P={p_d}"
+            )
+            # MPS Disconnect (IRQ3 bit 2) -> FET off, DISC event latched across 0x26+0x8B & cleared on read
+            e15.mmio[0x40007000] = 0x04
+            e15.run_irq(e15.irq3_vecs[0], count=20_000)
+            e15.pump(100_000)
+            assert (e15.mmio.get(0x40002000, 1) & 1) == 0, "FET still on after MPS disc!"
+            e15.bsc_write(bytes(c15), pump_count=120_000)
+            e15.bsc_write(b"\x8b\x01")
+            t15_disc, _ = e15.bsc_read(139)
+            assert (t15_disc[4] & 7) == 1 and (t15_disc[0x83] & 0x02) == 0x02
+            e15.bsc_write(b"\x8b\x01")
+            t15_clr, _ = e15.bsc_read(139)
+            assert (t15_clr[0x83] & 0x02) == 0, "MPS_DISC event not cleared on read!"
+    print(f"  S15 E2E PoE+ Class-4 PD (OEM==Clean) : PASS ([1,2,1,2,0] Mark, V={v_d} I={i_d}mA P={p_d/10:.1f}W -> MPS disc)")
 
     # S16: Overload 2.51 s fault cooldown & FET PG dropout protection
     e16 = BCM59121Emu(clean, reset_cause=0x0F)
@@ -518,8 +560,8 @@ def main() -> int:
         e16.mmio[0x40007000 + p * 4] = 0x40
         e16.run_irq(e16.irq3_vecs[p], count=20_000)
     e16.pump(120_000)
-    e16.mmio[0x4000C08C] = 0x0700
-    e16.mmio[0x4000C090] = 0x0700
+    e16.mmio[0x4000C0B0] = 0x0700
+    e16.mmio[0x4000C0B4] = 0x0700
     for _ in range(130):
         e16.run_irq(e16.systick_vec, count=40_000)
         e16.run_irq(e16.irq2_vec, count=80_000)

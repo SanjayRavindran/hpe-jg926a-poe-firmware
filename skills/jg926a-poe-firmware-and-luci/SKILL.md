@@ -50,25 +50,21 @@ Minimal `788 B` payload (`src/oem_patch_2way.c`) linked at `0x00008A80` inside O
 - `0x62`: Read 7 B raw slice from OEM `BCM59121` RAM tables.
 - `0x63`: Health summary (`num_chips=3`, `num_ports=24`, `dirty`, `mode`, `bank`, `limit_mode`, raw `P2`, marker `'A'`).
 
-## 4. Clean-Room C23 Codebase (`poe-firmware-m0516/` — Round 3.2 LIVE)
-**LIVE on `192.168.1.20` with `BCM_FW=clean` Round 3.2 (zero proprietary bytes)**:
-- **`M0516LDE` APROM**: `text=26,624 B`, `data=0 B`, `bss=3,296 B`, **`CRC-16/BUYPASS = 0x565d`**, `XMODEM = 0x3514`, tag `CR.3`
-  - `m0516lde1_poe_raw_40k.bin` SHA-256: `5d46604ca4381892a79fc64391be107ff802aada700236af973bbec01be65c3e` (**40,960 / 40,960 B live readback verified**)
-  - `poe_tool_mips_4kec` SHA-256: `4a5b549324261dd9eb6afdad743e716fc49315ebadc5beeb8918938c9fee58ea`
-- **Embedded `BCM59121 B0` RAM image**: `10,068 / 15,872 B` (**`-36.5%`** vs Stock), `CRC-16/BUYPASS = 0x76d2`, SHA-256 `18ee7198f577b056fdaa667b9968a847c77cbfa20af86cf7a85251110e11834d` (`16k`: `3457c125613c6ec81ed72d2a892775aaa6c30093632382755a856c95864c4668`).
-- **Live Silicon Proof (8/8 PASS)**:
-  - Full `40,960 B` APROM readback exact match; `CONFIG0/1` (`a36e47f4...`) & `LDROM v17.1` (`f327f893...`) untouched.
-  - `diag --burst 100` & post-`0x09` cold-boot (`uptime=4,309 ms`) `diag --burst 50`: **`DIAG PASS (0 failures)`**, `i2c_err=0`, `chips=3`.
-  - Simultaneous **all-3-chip `0x50 --mask 0007`** reset + automatic 256-chunk BootROM reload: **`bcm_reload 1 → 2` (16 s) → `4`**, `i2c_err=0`, **`advancing=24/24`** (`ch0 +100`, `ch1 +79`, `ch2 +82..+99`), **`p01`/`lan23` = `01 30 30 01` (Low-R)**, other `23/24` = **`01 10 30 01` (Open)**, temps `201–202 / 197–198 / 192 °C`.
-  - OpenWrt `ok=24/24 missing=none`, 3-chip `ubus call poe manage` (`lan24`/`lan16`/`lan1`) verified, `sensors` `+36.0 °C / 5000 RPM`, zero `realtek-poe` warnings.
-- **Exact Round 3.2 Hardening**:
-  - All-3-chip live BootROM `SLA+R` signature detection (`rx[6]` = `0x00`/`0x08`/`0x10`, `rx[12]=0x80`).
-  - Consistent `log_to_phy()` routing across `0x00`, `0x03`, `0x05`, `0x10`, `0x11`, `0x13`, `0x15`, `0x16`, `0x1A`, `0x1C`, `0x21`, `0x25`, `0x26`, `0x28`, `0x29`, `0x30`.
-  - `BCM59121 B0`: fixed `E6a` HW power-bank transpose (`bcm_check_power_bank()` reads `shed_masks_cfg[p]`), `E2b` Event-2 Class-7 overcurrent, `E2d` `2.20 s` classification watchdog timeout (`BCM_EV_CLASS_TO`), `E4a` `auto_powerup` (`b0&4` / `gflags&1`), `E4b` `2.48 s` host-grant backoff (`BCM_EV_GRANT_TO`), and `E5b` SW power-limit overload protection.
+## 4. Clean-Room C23 Codebase (`poe-firmware-m0516/` & `bcm59121-firmware/`)
+- **Post-Audit Hardened Repo Build (`24/24` Audit Fixes Verified Offline)**:
+  - **`M0516LDE` APROM (`BCM_FW=clean`)**: `text=27,456 B`, `data=0 B`, `bss=3,312 B`, **`CRC-16/BUYPASS = 0x5fda`**, `XMODEM = 0xc377`, tag `CR.3`, SHA-256 `392dc6a3abd286f290e009f9d1a6c68463efaa1575f2234e4d5c3dd50dc48b32` (`h3c`: `842e35243e41cf3073dba9a072ccbf1938e4ad401298eff00fb733da899baf5d`).
+  - **`M0516LDE` APROM (`BCM_FW=oem`)**: **`CRC-16/BUYPASS = 0xdc20`**, `XMODEM = 0x592b`, SHA-256 `e2d86ed7c86b12ba5785064560c25beb270d086644fb5107b69956050853c7ac` (verified in coupled 2-MCU `M7_coupled_oem_bcm`).
+  - **Embedded `BCM59121 B0` RAM image**: `11,016 / 15,872 B` (**`-30.6%`** vs Stock), **`CRC-16/BUYPASS = 0xfc5b`**, `15872` SHA-256 `420504e19b91386ba8635e6b1ba61f52583b0e93d750f3011ef7f2a2dd1a3233`, `16k` SHA-256 `af17913fc080f9fcb394df17ff868814ca479170d842aa3765f30d5a1f1e23cd`.
+  - **`poe_tool_mips_4kec`**: `450,544 B`, SHA-256 `b57354e28efc3b349c04b71f5110bb1ce194e11ad3c5e318c6cd5489a676098d` (enforces `TIOCEXCL` + non-blocking `flock` on `/dev/ttyS1`, accepts both `"P2"` and `"CR"` in `poe_uart_iap.py`).
+  - **Post-Audit Key Fixes (`analysis/jg926a-audit-and-remediation-report.md`)**:
+    - `BCM59121 B0`: `mode_i == 3` 12-bit calibrated classification current (`BCM-01`), `1 → 0 → 1 → 0` Mark pulse (`BCM-02`), atomic `cpsid i` IRQ event snapshot (`BCM-03`), `SLA+R`-only `port_events[]` clear (`BCM-04`), OTP word-30 V-trim (`BCM-05`), `1 kHz` (`51 ms`) 2-event PoE+ classification clock (`BCM-06`), `s[1] |= 0x80` + `ILIM |= 0x80` high-power PoE+ grant latch (`BCM-07`).
+    - `M0516LDE`: `Low/High/Critical` (`1/2/3`) priority + `lan24 → lan1` tie-break (`M0516-01`), interleaved per-chip reload + 16-NACK cap (`M0516-02`), `10 s` hysteresis budget auto-recovery (`M0516-03`), DataFlash `v7` (`rev_map` + `0x1F800` + `disconnect_type` + full `log_to_phy()`, `M0516-04`), `128 B` UART1 RX ring (`M0516-05`), `BCM_FW=oem` `fault_code & 0x02` closed-loop grant (`M0516-06`), `>= 512 B` linker SRAM stack guard (`min_sp = 0x20000e0c`, `M0516-07`).
+- **Live Baseline on `192.168.1.20` (Round 3.2 — Untouched During Audit)**:
+  - `M0516 CRC=0x565d` (`5d46604c...`, `40,960 / 40,960 B` live readback verified), `BCM CRC=0x76d2` (`18ee7198...`), `CONFIG0/1` (`a36e47f4...`) & `LDROM v17.1` (`f327f893...`) untouched, all-3-chip `0x50 --mask 0007` reload `1 → 4`, `ok=24/24`, zero `realtek-poe` warnings.
 - **Build & Verify**:
   ```sh
-  make -C bcm59121-firmware clean all test repro sim       # 11/11 host, repro, 17/17 Unicorn (peak stack 240 B)
-  make -C poe-firmware-m0516 BCM_FW=clean all patch-oem poe-tool test  # 6/6 host, CRC=0x565d
+  make -C bcm59121-firmware clean all test repro sim       # 12/12 host, repro, 17/17 Unicorn (S15 OEM==Clean, peak stack 248 B)
+  make -C poe-firmware-m0516 BCM_FW=clean all patch-oem poe-tool test  # 6/6 host, CRC=0x5fda
   ```
 - **Standalone flasher (`tools/poe_tool.c`)**: `dry-run`, `probe [--patch]`, `diag [--burst N]`, `dump`, `reset-chip --mask <hex>`, `flash [--verify-patch]`, `b64dec`.
 
@@ -77,10 +73,10 @@ Deployed to `192.168.1.20` (persisted via `/etc/sysupgrade.conf` and `/etc/rc.lo
 - `/usr/share/rpcd/acl.d/luci-app-poe.json` & `/usr/share/luci/menu.d/luci-app-poe.json` (**Network → PoE → Status / Configuration**)
 - `/www/luci-static/resources/view/status/include/28_poe.js` (Overview widget — **hardened** to show a retrying fallback row instead of returning `null`)
 - `/www/luci-static/resources/view/poe/status.js` (5 s live `lan1`–`lan24` table — **hardened** with `.catch()` in `refreshData()` and a warning banner during restarts)
-- `/www/luci-static/resources/view/poe/config.js` & `/usr/libexec/poe-verify.sh` (boot self-heal)
+- `/www/luci-static/resources/view/poe/config.js` (emits standard OpenWrt `Low`/`High`/`Critical` priority strings matching `realtek-poe` wire `1/2/3`) & `/usr/libexec/poe-verify.sh` (boot self-heal)
 
 Remember: after changing `menu.d`, clear `/tmp/luci-indexcache*`, reload `rpcd`, and open a **new browser tab** to bypass LuCI's `sessionStorage` menu cache.
 
 ## 6. Untested Clean-Room `LDROM` (`untested/poe-ldrom-m0516/`)
-- **Untested on live silicon** — do **not** overwrite live `LDROM` (`0x00100000..0x00100FFF`) without an external SWD programmer (`Nu-Link`).
-- `2,160 / 4,096 B` (`data=0 B`, `bss=68 B`), SHA-256 `6402e04aaa9c1119906cb12cfc5b5da92381aa9c5c4a9848fdbb5aee4131ee22`; `7/7` host ASan/UBSan + `repro` + `8/8` Unicorn diff PASS (incl. `S7` PTY flash of Round 3.2 `5d46604c...`).
+- **Untested on live silicon** — `LDROM` **cannot** be flashed over UART1 (`poe_tool`); it requires an external **`Nu-Link` SWD ICP programmer** (`P4.6`/`P4.7`/`nRST`/`3.3 V`/`GND`). Never overwrite live `LDROM` (`0x00100000..0x00100FFF`) without SWD wired and readback-verified against `jg926a_poe_m0516lde1_ldrom_4k.bin` (`f327f893...`).
+- `2,700 / 4,096 B` (`data=0 B`, `bss=72 B`), SHA-256 `c32b07ab53804ac7fcd69f30efabdc3e9f7a2d143383912b576885c961f1201d`; `8/8` host ASan/UBSan + `repro` + `8/8` Unicorn diff PASS (`SYS_REGWRPROT` + `ISP_EN` + `ISB` + `PORCR=0x5AA5` + `STCLK=HXT/2` + `BOD`/`WDT` ISRs + `0x09` CRC gate + `2B`/`12B` `E0 40` + `S7` 683-chunk PTY flash of `0x5fda`).

@@ -9,9 +9,22 @@ static_assert(sizeof(poe_state_t) <= 3200u, "poe_state_t exceeds safe 4 KiB SRAM
 
 static constexpr uint32_t UART_FRAME_TIMEOUT_MS = 50u;
 static constexpr size_t DF_CFG_HDR_SIZE         = 10u; /* 8 B config + 2 B CRC-16/BUYPASS BE */
+static constexpr uint32_t DF_DISC_CFG_ADDR      = 0x0001F010u; /* 24 B (96 x 2-bit disc) in 0x1F000 page */
+static constexpr size_t DF_DISC_CFG_SIZE        = 24u;
 
 static poe_state_t g_poe_state;
 static bcm59121_chip_t g_chips[BCM59121_MAX_CHIPS];
+
+static void rebuild_rev_map(poe_state_t *st)
+{
+    memset(st->rev_map, 0xFF, BCM59121_MAX_PORTS);
+    for (uint8_t lport = 0u; lport < BCM59121_MAX_PORTS; lport++) {
+        uint8_t phy = st->port_map[lport];
+        if (phy < BCM59121_MAX_PORTS && st->rev_map[phy] == 0xFFu) {
+            st->rev_map[phy] = lport;
+        }
+    }
+}
 
 static uint16_t crc16_buypass_step(uint16_t crc, const uint8_t *data, uint32_t len)
 {
@@ -95,12 +108,13 @@ static bool bcm_slice_read(uint8_t chip_idx, uint8_t offset, uint8_t out[7])
 static void df_save_config(void)
 {
     uint8_t hdr[DF_CFG_HDR_SIZE];
+    uint8_t disc_packed[DF_DISC_CFG_SIZE];
     uint8_t chunk[20]; /* 4 ports x 5 B = 20 B (word-aligned, zero .bss cost) */
     uint16_t crc = 0u;
     uint8_t p, k;
 
     hdr[0] = 0x96u;
-    hdr[1] = 6u;
+    hdr[1] = 7u; /* v7 includes 24-byte per-port disconnect_type table @ 0x1F010 */
     hdr[2] = g_poe_state.global_limit_mode;
     hdr[3] = g_poe_state.port_map_en;
     hdr[4] = (uint8_t)(g_poe_state.budget_dw[0] >> 8);
@@ -108,7 +122,14 @@ static void df_save_config(void)
     hdr[6] = (uint8_t)(g_poe_state.guard_dw[0] >> 8);
     hdr[7] = (uint8_t)(g_poe_state.guard_dw[0] & 0xFFu);
 
+    memset(disc_packed, 0, sizeof(disc_packed));
+    for (p = 0u; p < BCM59121_MAX_PORTS; p++) {
+        uint8_t d = (uint8_t)(port_cfg_get_disc(&g_poe_state.port_cfg[p]) & 0x03u);
+        disc_packed[p >> 2u] |= (uint8_t)(d << ((p & 3u) * 2u));
+    }
+
     crc = crc16_buypass_step(crc, hdr, 8u);
+    crc = crc16_buypass_step(crc, disc_packed, sizeof(disc_packed));
     (void)hal_fmc_erase_page(DF_GLOBAL_CFG_ADDR);
     (void)hal_fmc_erase_page(DF_GLOBAL_CFG_ADDR + 0x200u);
 
@@ -126,6 +147,7 @@ static void df_save_config(void)
     hdr[8] = (uint8_t)(crc >> 8);
     hdr[9] = (uint8_t)(crc & 0xFFu);
     hal_fmc_write_bytes(DF_GLOBAL_CFG_ADDR, hdr, sizeof(hdr));
+    hal_fmc_write_bytes(DF_DISC_CFG_ADDR, disc_packed, sizeof(disc_packed));
     hal_fmc_write_bytes(DF_PORT_MAP_ADDR, g_poe_state.port_map, DF_PORT_MAP_SIZE);
 }
 
@@ -153,6 +175,87 @@ static const poe_hal_ops_t g_hal_ops = {
     .factory_reset  = df_factory_reset,
 };
 
+/* Cold-boot DataFlash loader kept noinline so its 160+ B scratch arrays are reclaimed
+ * from the 4 KiB SRAM stack before main()'s superloop begins! */
+static __attribute__((noinline)) void boot_load_dataflash(void)
+{
+    uint8_t factory_hdr[4];
+    uint8_t gcfg_hdr[DF_CFG_HDR_SIZE];
+    uint8_t saved_map[DF_PORT_MAP_SIZE];
+
+    /* Load persisted global config + 480 B port configs + 96 B port map if magic/CRC match
+     * (supports both v6 legacy and v7 with disconnect_type table). */
+    hal_fmc_read_bytes(DF_GLOBAL_CFG_ADDR, gcfg_hdr, sizeof(gcfg_hdr));
+    if (gcfg_hdr[0] == 0x96u && (gcfg_hdr[1] == 6u || gcfg_hdr[1] == 7u)) {
+        uint16_t stored_crc = (uint16_t)(((uint16_t)gcfg_hdr[8] << 8) | gcfg_hdr[9]);
+        uint16_t calc_crc = crc16_buypass_step(0u, gcfg_hdr, 8u);
+        uint8_t disc_packed[DF_DISC_CFG_SIZE];
+        uint8_t chunk[20];
+        uint8_t p, k;
+        if (gcfg_hdr[1] == 7u) {
+            hal_fmc_read_bytes(DF_DISC_CFG_ADDR, disc_packed, sizeof(disc_packed));
+            calc_crc = crc16_buypass_step(calc_crc, disc_packed, sizeof(disc_packed));
+        }
+        for (p = 0u; p < BCM59121_MAX_PORTS; p = (uint8_t)(p + 4u)) {
+            hal_fmc_read_bytes(DF_PORT_CFG_ADDR + (uint32_t)p * 5u, chunk, sizeof(chunk));
+            calc_crc = crc16_buypass_step(calc_crc, chunk, sizeof(chunk));
+        }
+        hal_fmc_read_bytes(DF_PORT_MAP_ADDR, saved_map, DF_PORT_MAP_SIZE);
+        calc_crc = crc16_buypass_step(calc_crc, saved_map, DF_PORT_MAP_SIZE);
+        if (calc_crc == stored_crc) {
+            g_poe_state.global_limit_mode = gcfg_hdr[2] & 0x03u;
+            g_poe_state.port_map_en = (gcfg_hdr[3] != 0u) ? 1u : 0u;
+            g_poe_state.budget_dw[0] = (uint16_t)(((uint16_t)gcfg_hdr[4] << 8) | gcfg_hdr[5]);
+            g_poe_state.guard_dw[0]  = (uint16_t)(((uint16_t)gcfg_hdr[6] << 8) | gcfg_hdr[7]);
+            for (p = 0u; p < BCM59121_MAX_PORTS; p = (uint8_t)(p + 4u)) {
+                hal_fmc_read_bytes(DF_PORT_CFG_ADDR + (uint32_t)p * 5u, chunk, sizeof(chunk));
+                for (k = 0u; k < 4u; k++) {
+                    uint8_t idx = (uint8_t)(p + k);
+                    bcm59121_unpack_port_cfg5(&chunk[k * 5u], &g_poe_state.port_cfg[idx]);
+                    if (gcfg_hdr[1] == 7u) {
+                        uint8_t d = (uint8_t)((disc_packed[idx >> 2u] >> ((idx & 3u) * 2u)) & 0x03u);
+                        port_cfg_set_disc(&g_poe_state.port_cfg[idx], d);
+                    }
+                    g_poe_state.port_telem[idx].status =
+                        (idx < g_poe_state.num_ports && g_poe_state.port_cfg[idx].enable)
+                        ? PSE_STATUS_SEARCHING : PSE_STATUS_DISABLED;
+                }
+            }
+            bool map_valid = true;
+            for (p = 0u; p < BCM59121_MAX_PORTS; p++) {
+                if (saved_map[p] >= BCM59121_MAX_PORTS) {
+                    map_valid = false;
+                    break;
+                }
+            }
+            if (map_valid) {
+                memcpy(g_poe_state.port_map, saved_map, DF_PORT_MAP_SIZE);
+                rebuild_rev_map(&g_poe_state);
+            }
+        }
+    }
+
+    /* Load factory board 196-byte port-map @ 0x1F800 (OEM 0x1cc8 + 0x37e8 + 0x35b4) */
+    hal_fmc_read_bytes(DF_FACTORY_MAP_ADDR, factory_hdr, sizeof(factory_hdr));
+    if (factory_hdr[0] == 0xADu && factory_hdr[1] == 0xDEu) {
+        g_poe_state.factory_map_en = 1u;
+        if (factory_hdr[3] > 0u && factory_hdr[3] <= BCM59121_MAX_PORTS) {
+            g_poe_state.num_ports = factory_hdr[3];
+        }
+        uint8_t fmap_pair[8];
+        for (uint8_t p = 0u; p < g_poe_state.num_ports; p = (uint8_t)(p + 4u)) {
+            hal_fmc_read_bytes(DF_FACTORY_MAP_ADDR + 4u + (uint32_t)p * 2u, fmap_pair, sizeof(fmap_pair));
+            for (uint8_t k = 0u; k < 4u && (uint8_t)(p + k) < g_poe_state.num_ports; k++) {
+                uint8_t phy = (uint8_t)(fmap_pair[k * 2u] & 0x7Fu);
+                if (phy < BCM59121_MAX_PORTS) {
+                    g_poe_state.port_map[p + k] = phy;
+                }
+            }
+        }
+        rebuild_rev_map(&g_poe_state);
+    }
+}
+
 int main(void)
 {
     uint8_t rx_buf[POE_FRAME_LEN];
@@ -161,9 +264,6 @@ int main(void)
     uint8_t poll_state = 0u;
     uint8_t poll_chip = 0u;
     uint8_t num_chips;
-    uint8_t factory_hdr[4];
-    uint8_t gcfg_hdr[DF_CFG_HDR_SIZE];
-    uint8_t saved_map[DF_PORT_MAP_SIZE];
     uint8_t i;
     uint32_t last_rx_ms = 0u;
     uint32_t last_poll_ms;
@@ -189,42 +289,7 @@ int main(void)
         g_poe_state.chip_addrs[i] = g_chips[i].i2c_addr;
     }
 
-    /* Load persisted global config + 480 B port configs + 96 B port map if magic/CRC match */
-    hal_fmc_read_bytes(DF_GLOBAL_CFG_ADDR, gcfg_hdr, sizeof(gcfg_hdr));
-    if (gcfg_hdr[0] == 0x96u && gcfg_hdr[1] == 6u) {
-        uint16_t stored_crc = (uint16_t)(((uint16_t)gcfg_hdr[8] << 8) | gcfg_hdr[9]);
-        uint16_t calc_crc = crc16_buypass_step(0u, gcfg_hdr, 8u);
-        uint8_t chunk[20];
-        uint8_t p, k;
-        for (p = 0u; p < BCM59121_MAX_PORTS; p = (uint8_t)(p + 4u)) {
-            hal_fmc_read_bytes(DF_PORT_CFG_ADDR + (uint32_t)p * 5u, chunk, sizeof(chunk));
-            calc_crc = crc16_buypass_step(calc_crc, chunk, sizeof(chunk));
-        }
-        hal_fmc_read_bytes(DF_PORT_MAP_ADDR, saved_map, DF_PORT_MAP_SIZE);
-        calc_crc = crc16_buypass_step(calc_crc, saved_map, DF_PORT_MAP_SIZE);
-        if (calc_crc == stored_crc) {
-            g_poe_state.global_limit_mode = gcfg_hdr[2];
-            g_poe_state.port_map_en = gcfg_hdr[3];
-            g_poe_state.budget_dw[0] = (uint16_t)(((uint16_t)gcfg_hdr[4] << 8) | gcfg_hdr[5]);
-            g_poe_state.guard_dw[0]  = (uint16_t)(((uint16_t)gcfg_hdr[6] << 8) | gcfg_hdr[7]);
-            for (p = 0u; p < BCM59121_MAX_PORTS; p = (uint8_t)(p + 4u)) {
-                hal_fmc_read_bytes(DF_PORT_CFG_ADDR + (uint32_t)p * 5u, chunk, sizeof(chunk));
-                for (k = 0u; k < 4u; k++) {
-                    bcm59121_unpack_port_cfg5(&chunk[k * 5u], &g_poe_state.port_cfg[p + k]);
-                }
-            }
-            memcpy(g_poe_state.port_map, saved_map, DF_PORT_MAP_SIZE);
-        }
-    }
-
-    /* Load factory board port-map header if DataFlash magic 0xDEAD present */
-    hal_fmc_read_bytes(DF_FACTORY_MAP_ADDR, factory_hdr, sizeof(factory_hdr));
-    if (factory_hdr[0] == 0xADu && factory_hdr[1] == 0xDEu) {
-        g_poe_state.factory_map_en = 1u;
-        if (factory_hdr[3] > 0u && factory_hdr[3] <= BCM59121_MAX_PORTS) {
-            g_poe_state.num_ports = factory_hdr[3];
-        }
-    }
+    boot_load_dataflash();
 
     /* G2 FIX: Broadcast-load 16 KiB BCM59121 B0 RAM firmware over I2C (0x7F) */
     if (num_chips > 0u) {
@@ -290,7 +355,10 @@ int main(void)
                     bool any_fault = false;
                     uint32_t led_bits = 0u;
                     for (idx = 0u; idx < g_poe_state.num_ports; idx++) {
-                        uint8_t st = g_poe_state.port_telem[idx].status;
+                        uint8_t phy = ((g_poe_state.port_map_en || g_poe_state.factory_map_en) &&
+                                       g_poe_state.port_map[idx] < BCM59121_MAX_PORTS)
+                                      ? g_poe_state.port_map[idx] : idx;
+                        uint8_t st = g_poe_state.port_telem[phy].status;
                         if (st == PSE_STATUS_FAULT || st == PSE_STATUS_OTHER_FAULT) {
                             any_fault = true;
                         }

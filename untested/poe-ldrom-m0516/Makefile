@@ -4,7 +4,7 @@ OBJCOPY    := $(CROSS)objcopy
 SIZE       := $(CROSS)size
 HOST_CC    := gcc
 PYTHON     := python3
-SIM_PYTHON ?= $(if $(wildcard ../../.venv/bin/python3),../../.venv/bin/python3,python3)
+SIM_PYTHON ?= $(if $(wildcard ../../.venv/bin/python3),$(abspath ../../.venv/bin/python3),python3)
 
 TARGET     := m0516lde1_ldrom
 BUILD_DIR  := build
@@ -59,6 +59,7 @@ repro:
 	@echo "REPRODUCIBLE LDROM BUILD VERIFIED"
 
 sim: all
+	@test -x ../../poe-firmware-m0516/build/poe_tool_host || $(MAKE) -C ../../poe-firmware-m0516 poe-tool
 	$(SIM_PYTHON) tools/sim_ldrom_differential.py
 
 check: all test repro sim

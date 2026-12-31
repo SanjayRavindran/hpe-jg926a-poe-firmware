@@ -37,12 +37,14 @@ function sortPortNames(names) {
 }
 
 function formatPriority(val) {
-	if (val === 0 || val === '0')
-		return _('Critical (0)');
-	if (val === 1 || val === '1')
-		return _('High (1)');
+	if (val === 3 || val === '3')
+		return _('Critical (3)');
 	if (val === 2 || val === '2')
-		return _('Low (2)');
+		return _('High (2)');
+	if (val === 1 || val === '1')
+		return _('Normal (1)');
+	if (val === 0 || val === '0')
+		return _('Low (0)');
 	return (val != null) ? String(val) : '—';
 }
 

@@ -408,6 +408,37 @@ static void test_diag_2way_and_shedding(poe_state_t *st)
     poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
     assert(st->shed_active[11] == 0u && st->shed_masks[11] == 0u);
 
+    /* Hysteresis auto-recovery: shed two ports (prio 0 on p11, prio 1 on p10), then drop load
+     * so headroom >= 37.0 W; after 8 consecutive polls, p10 (higher prio) recovers first! */
+    st->port_cfg[10].priority = 1u;
+    st->port_cfg[11].priority = 0u;
+    st->port_telem[10].status = PSE_STATUS_DELIVERING; st->port_telem[10].power_dw = 300u;
+    st->port_telem[11].status = PSE_STATUS_DELIVERING; st->port_telem[11].power_dw = 300u;
+    st->port_telem[9].status  = PSE_STATUS_DELIVERING; st->port_telem[9].power_dw  = 500u; /* total = 380 W > 333 W */
+    poe_budget_enforce(st);
+    assert(st->shed_active[11] == 1u && st->shed_active[10] == 1u);
+    st->port_telem[10].power_dw = 0u;
+    st->port_telem[11].power_dw = 0u;
+    /* Drop load on p8 & p9 so total = 240 W (headroom = 93 W >= 37 W) */
+    st->port_telem[8].power_dw = 0u;
+    st->port_telem[9].power_dw = 0u;
+    for (i = 0u; i < 7u; i++) {
+        poe_budget_enforce(st);
+        assert(st->shed_active[10] == 1u && st->shed_active[11] == 1u);
+    }
+    poe_budget_enforce(st);
+    assert(st->shed_active[10] == 0u && st->shed_active[11] == 1u); /* prio 1 recovered first! */
+    for (i = 0u; i < 8u; i++) {
+        poe_budget_enforce(st);
+    }
+    assert(st->shed_active[11] == 0u); /* prio 0 recovered 8 polls later! */
+    /* Restore 30 W on p0..p10 for subsequent tests */
+    for (i = 0u; i < 12u; i++) {
+        st->port_cfg[i].priority = 2u;
+        st->port_telem[i].status = PSE_STATUS_DELIVERING;
+        st->port_telem[i].power_dw = 300u;
+    }
+
     /* 0x0A GLOBAL_THRESH reflects dynamically in 0x2B */
     args[0] = 0xA8u; args[1] = 0x11u; args[2] = 0x22u; args[3] = 0x04u; args[4] = 0x55u;
     build_frame(rx, POE_CMD_GLOBAL_THRESH, 14u, args);
@@ -453,6 +484,13 @@ static void test_diag_2way_and_shedding(poe_state_t *st)
     build_frame(rx, POE_CMD_GET_PORT_SHORT_ST, 21u, args);
     poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
     assert(tx[2] == 0u && tx[3] == PSE_STATUS_DELIVERING);
+    /* Verify 0x2A GET_GROUP_STATUS also honors logical->physical map (log 0 -> phy 5) */
+    st->port_telem[5].detected_class = 4u;
+    st->port_cfg[5].poe_plus = 1u;
+    memset(args, 0xFF, sizeof(args)); args[0] = 0u;
+    build_frame(rx, POE_CMD_GET_GROUP_STATUS, 22u, args);
+    poe_proto_handle_frame(st, rx, POE_FRAME_LEN, tx);
+    assert(tx[2] == 0u && tx[3] == (0x80u | (4u << 4) | PSE_STATUS_DELIVERING));
 
     /* 0xE0 C0 AA LDROM handoff request (OEM: rx[0]=0xE0, rx[1]=0xC0, rx[2]=0xAA) */
     memset(args, 0xFF, sizeof(args));

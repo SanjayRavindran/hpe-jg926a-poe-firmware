@@ -11,6 +11,7 @@ static uint32_t g_aprom_erases;
 static uint32_t g_cfg_erases;
 static uint32_t g_flag_erases;
 static uint32_t g_reboots;
+static uint32_t g_ldrom_reboots;
 static bool     g_cfg_unlocked;
 
 static uint32_t read_le32(const uint8_t *p)
@@ -67,8 +68,9 @@ static bool mock_erase(uint32_t addr)
     return false;
 }
 
-static void mock_cfg_en(bool en) { g_cfg_unlocked = en; }
-static void mock_reboot(void)    { g_reboots++; }
+static void mock_cfg_en(bool en)   { g_cfg_unlocked = en; }
+static void mock_reboot(void)      { g_reboots++; }
+static void mock_reboot_ldr(void)  { g_ldrom_reboots++; }
 
 static const ldrom_hal_t g_mock_hal = {
     .fmc_read_word  = mock_read,
@@ -76,6 +78,7 @@ static const ldrom_hal_t g_mock_hal = {
     .fmc_erase_page = mock_erase,
     .fmc_cfg_enable = mock_cfg_en,
     .reboot_aprom   = mock_reboot,
+    .reboot_ldrom   = mock_reboot_ldr,
 };
 
 static void reset_env(void)
@@ -88,6 +91,7 @@ static void reset_env(void)
     g_cfg_erases = 0u;
     g_flag_erases = 0u;
     g_reboots = 0u;
+    g_ldrom_reboots = 0u;
     g_cfg_unlocked = false;
 }
 
@@ -146,7 +150,7 @@ int main(void)
     assert(ldrom_boot_or_enter_iap(&g_mock_hal) == false);
     assert(g_aprom_erases == 80u && g_reboots == 0u);
 
-    /* 4. 0x20 -> 0xAF, bad checksum -> 0xFE, 0x09 -> safe exit */
+    /* 4. 0x20 -> 0xAF, bad checksum -> 0xFE, 0x09 -> safe LDROM vs APROM exit */
     reset_env();
     memset(&ctx, 0, sizeof(ctx));
     ctx.hal = &g_mock_hal;
@@ -156,11 +160,17 @@ int main(void)
     rx[11] ^= 0x11u;
     ldrom_dispatch_packet(&ctx, rx, 12u, tx);
     assert(tx[0] == 0xFEu && tx[11] == 0xFEu);
+    /* 0x09 on erased/corrupt APROM MUST NOT jump to APROM; resets back to LDROM (BS=1)! */
     make_frame12(rx, 0x09u, 0x00u, 0x00u);
     ldrom_dispatch_packet(&ctx, rx, 12u, tx);
     assert(tx[0] == 0x09u && tx[11] == 0x09u);
     ldrom_exec_deferred(&ctx);
-    assert(g_reboots == 1u && g_aprom_erases == 0u);
+    assert(g_reboots == 0u && g_ldrom_reboots == 1u && g_aprom_erases == 0u);
+    /* 0x09 on verified valid APROM cleanly boots APROM (BS=0) */
+    memcpy(g_aprom, valid, LDROM_APROM_SIZE);
+    ldrom_dispatch_packet(&ctx, rx, 12u, tx);
+    ldrom_exec_deferred(&ctx);
+    assert(g_reboots == 1u && g_ldrom_reboots == 1u && g_aprom_erases == 0u);
 
     /* 5. E0 C0 triggers 80-page erase */
     make_frame12(rx, 0xE0u, 0xC0u, 0xAAu);
@@ -169,12 +179,21 @@ int main(void)
     ldrom_exec_deferred(&ctx);
     assert(g_aprom_erases == 80u);
 
-    /* 6. OOB E0 80 write is rejected safely */
+    /* 6. OOB, unaligned, and oversized (>60 B) E0 80 writes are rejected with 0xFE */
     rx[0] = 0xE0u; rx[1] = 0x80u; rx[2] = 0x9Fu; rx[3] = 0xF0u;
     memset(&rx[4], 0xAA, 32u);
     ldrom_dispatch_packet(&ctx, rx, 36u, tx);
-    assert_af_frame(tx);
-    assert(ctx.write_pending == 0u);
+    assert(tx[0] == 0xFEu && tx[11] == 0xFEu && ctx.write_pending == 0u);
+    /* Unaligned offset 0x0002 */
+    rx[2] = 0x00u; rx[3] = 0x02u;
+    ldrom_dispatch_packet(&ctx, rx, 20u, tx);
+    assert(tx[0] == 0xFEu && tx[11] == 0xFEu && ctx.write_pending == 0u);
+    /* Oversized burst (> 64 B total) */
+    uint8_t big_rx[68];
+    memset(big_rx, 0xAA, sizeof(big_rx));
+    big_rx[0] = 0xE0u; big_rx[1] = 0x80u; big_rx[2] = 0x00u; big_rx[3] = 0x00u;
+    ldrom_dispatch_packet(&ctx, big_rx, sizeof(big_rx), tx);
+    assert(tx[0] == 0xFEu && tx[11] == 0xFEu && ctx.write_pending == 0u);
 
     /* 7. Full 683-chunk E0 80 stream + invalid E0 40 reject + valid E0 40 commit */
     reset_env();
@@ -204,6 +223,16 @@ int main(void)
     ldrom_exec_deferred(&ctx);
     assert(g_iap_flag == 0xFFFFFFFFu && g_reboots == 1u);
 
-    puts("ALL 7/7 CLEAN-ROOM LDROM HOST TESTS PASSED (ASan/UBSan clean)");
+    /* 8. Comware 12-byte E0 40 commit frame accepted; malformed 3-byte E0 40 rejected */
+    uint8_t bad_commit[3] = {0xE0u, 0x40u, 0x00u};
+    ldrom_dispatch_packet(&ctx, bad_commit, 3u, tx);
+    assert(tx[0] == 0xFEu && tx[11] == 0xFEu && ctx.commit_pending == 0u);
+    uint8_t cw_commit[12] = {0xE0u, 0x40u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x20u};
+    ldrom_dispatch_packet(&ctx, cw_commit, 12u, tx);
+    assert_af_frame(tx);
+    ldrom_exec_deferred(&ctx);
+    assert(g_reboots == 2u);
+
+    puts("ALL 8/8 CLEAN-ROOM LDROM HOST TESTS PASSED (ASan/UBSan clean)");
     return 0;
 }

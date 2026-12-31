@@ -74,6 +74,7 @@ typedef struct {
     uint8_t power_bank;     /* byte 0x82 of 0x69 packet (BCM 0x4000600C & 7) */
     uint16_t reload_chunk;  /* non-blocking reload cursor (0..256; 0xFFFF = idle) */
     uint8_t reload_wait_ticks; /* non-blocking 50 ms steps after 0x70 0x40 exec */
+    uint8_t reload_err_cnt; /* consecutive I2C NACK counter during reload */
     uint8_t port_events[BCM59121_PORTS_PER_CHIP]; /* bytes 0x83..0x8A */
 } bcm59121_chip_t;
 

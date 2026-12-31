@@ -137,13 +137,14 @@ typedef struct {
     uint8_t  class2;
     uint8_t  ilim_reg;
     uint8_t  last_action;
+    uint8_t  inrush_trim_cnt;
 } bcm_port_cb_t;
 
 typedef struct {
     uint8_t  state;       /* 0..5 matching 0x7340 */
     uint8_t  active_port;
     uint8_t  pending_mask;
-    uint8_t  timer;       /* 10 ms ticks */
+    uint8_t  timer;       /* 1 ms IRQ2 ADC ticks (15/12/15/9 ms IEEE 802.3at) */
     uint8_t  class1;
     uint8_t  class2;
 } bcm_class_bank_t;
@@ -165,7 +166,7 @@ typedef struct {
     void (*set_fet)(uint8_t port, uint8_t on, uint8_t four_pair);
     void (*set_ilim)(uint8_t port, uint8_t ilim_reg);
     void (*set_disc_mode)(uint8_t port, uint8_t mode);
-    void (*set_class_pulse)(uint8_t bank, uint8_t port, uint8_t on);
+    void (*set_class_pulse)(uint8_t bank, uint8_t port, uint8_t mode);
     void (*set_pbank_masks)(const uint16_t shed_hw[BCM_PORTS]);
     void (*set_pbank_mode)(uint8_t sw_mode, uint8_t bank);
     void (*hw_reset)(void);

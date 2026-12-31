@@ -21,8 +21,10 @@ void Default_Handler(void)
     }
 }
 
-void SysTick_Handler(void) __attribute__((weak, alias("Default_Handler")));
-void UART1_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
+void BOD_IRQHandler(void)     __attribute__((weak, alias("Default_Handler")));
+void WDT_IRQHandler(void)     __attribute__((weak, alias("Default_Handler")));
+void SysTick_Handler(void)    __attribute__((weak, alias("Default_Handler")));
+void UART1_IRQHandler(void)   __attribute__((weak, alias("Default_Handler")));
 
 [[noreturn]] void Reset_Handler(void)
 {
@@ -48,5 +50,7 @@ const isr_fn_t g_vectors[48] = {
     [2]  = Default_Handler,   /* NMI */
     [3]  = Default_Handler,   /* HardFault */
     [15] = SysTick_Handler,   /* SysTick */
+    [16] = BOD_IRQHandler,    /* IRQ0: Brown-Out Detector (CBODEN=0 on JG926A) */
+    [17] = WDT_IRQHandler,    /* IRQ1: Watchdog Timer */
     [29] = UART1_IRQHandler,  /* IRQ13: UART1 */
 };

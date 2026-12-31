@@ -269,9 +269,7 @@ void bcm59121_poll_step(bcm59121_chip_t *chips, uint8_t num_chips,
                         uint8_t *state, uint8_t *chip_idx,
                         uint8_t *i2c_err_cnt, uint8_t *reload_cnt)
 {
-    uint8_t tx_cfg[BCM59121_CFG_TOTAL_LEN];
-    uint8_t trig[2];
-    uint8_t rx[BCM59121_PKT_TOTAL_LEN];
+    uint8_t io_buf[BCM59121_PKT_TOTAL_LEN];
     bcm59121_chip_t *ch;
     uint8_t p;
 
@@ -279,36 +277,59 @@ void bcm59121_poll_step(bcm59121_chip_t *chips, uint8_t num_chips,
         *chip_idx = 0u;
         return;
     }
+
+    /* Advance global 50 ms post-exec boot / backoff timers across all chips so healthy chips
+     * continue round-robin polling while any reloading chip finishes its 1600 ms boot delay. */
+    for (uint8_t ci = 0u; ci < num_chips; ci++) {
+        bcm59121_chip_t *rc = &chips[ci];
+        if (!rc->fw_loaded && rc->reload_chunk != 0xFFFFu && rc->reload_wait_ticks > 0u) {
+            rc->reload_wait_ticks--;
+            if (rc->reload_wait_ticks == 0u && rc->reload_chunk >= BCM59121_FW_NUM_CHUNKS) {
+                rc->fw_loaded = true;
+                rc->reload_chunk = 0xFFFFu;
+                rc->reload_err_cnt = 0u;
+                if (reload_cnt) {
+                    (*reload_cnt)++;
+                }
+            }
+        }
+    }
+
     ch = &chips[*chip_idx];
     if (!ch->present) {
         *chip_idx = (uint8_t)((*chip_idx + 1u) % num_chips);
         return;
     }
 
-    /* Non-blocking per-chip RAM firmware reload (1 chunk per 50 ms step) */
+    /* Non-blocking per-chip RAM firmware reload (up to 8 chunks = 12.2 ms @ 400 kHz per turn,
+     * then advance *chip_idx so healthy chips are never starved!). */
     if (!ch->fw_loaded && ch->reload_chunk != 0xFFFFu) {
-        if (ch->reload_wait_ticks > 0u) {
-            ch->reload_wait_ticks--;
-            if (ch->reload_wait_ticks == 0u) {
-                ch->fw_loaded = true;
-                ch->reload_chunk = 0xFFFFu;
-                if (reload_cnt) {
-                    (*reload_cnt)++;
+        if (ch->reload_wait_ticks == 0u) {
+            for (uint8_t batch = 0u; batch < 8u; batch++) {
+                size_t len = bcm59121_build_fw_chunk(io_buf, ch->reload_chunk, bcm59121_fw_payload);
+                hal_wdt_kick();
+                if (hal_i2c0_write_read(ch->i2c_addr, io_buf, len, nullptr, 0u)) {
+                    ch->reload_err_cnt = 0u;
+                    if (ch->reload_chunk >= BCM59121_FW_NUM_CHUNKS) {
+                        ch->reload_wait_ticks = 32u; /* 32 * 50 ms = 1600 ms boot delay */
+                        break;
+                    }
+                    ch->reload_chunk++;
+                } else {
+                    if (i2c_err_cnt) {
+                        (*i2c_err_cnt)++;
+                    }
+                    if (++ch->reload_err_cnt >= 8u) {
+                        /* Back off 2.0 s if chip is unresponsive so I2C0 is not spammed */
+                        ch->reload_err_cnt = 0u;
+                        ch->reload_wait_ticks = 40u;
+                    }
+                    break;
                 }
             }
-            return;
         }
-        uint8_t pkt[68];
-        size_t len = bcm59121_build_fw_chunk(pkt, ch->reload_chunk, bcm59121_fw_payload);
-        if (hal_i2c0_write_read(ch->i2c_addr, pkt, len, nullptr, 0u)) {
-            if (ch->reload_chunk >= BCM59121_FW_NUM_CHUNKS) {
-                ch->reload_wait_ticks = 32u; /* 32 * 50 ms = 1600 ms boot delay */
-            } else {
-                ch->reload_chunk++;
-            }
-        } else if (i2c_err_cnt) {
-            (*i2c_err_cnt)++;
-        }
+        *state = 0u;
+        *chip_idx = (uint8_t)((*chip_idx + 1u) % num_chips);
         return;
     }
 
@@ -322,13 +343,13 @@ void bcm59121_poll_step(bcm59121_chip_t *chips, uint8_t num_chips,
             rst_byte = BCM59121_RESET_MAGIC;
             *chip_reset_mask &= (uint16_t)~(1u << *chip_idx);
         }
-        (void)bcm59121_build_config_26(tx_cfg,
+        (void)bcm59121_build_config_26(io_buf,
                                        &shed_masks[ch->base_port],
                                        global_mode,
                                        &cfgs[ch->base_port],
                                        rst_byte, uvlo_off, ovlo_off, auto_disc, global_flags,
                                        global_disable);
-        if (hal_i2c0_write_read(ch->i2c_addr, tx_cfg, sizeof(tx_cfg), nullptr, 0u)) {
+        if (hal_i2c0_write_read(ch->i2c_addr, io_buf, BCM59121_CFG_TOTAL_LEN, nullptr, 0u)) {
             /* Clear one-shot action bits 0x7E after successful push (OEM 0x3c30),
              * preserving bit 0 (power grant) and bit 7. */
             for (p = 0u; p < BCM59121_PORTS_PER_CHIP; p++) {
@@ -341,14 +362,14 @@ void bcm59121_poll_step(bcm59121_chip_t *chips, uint8_t num_chips,
         break;
     }
     case 2u:
-        trig[0] = BCM59121_REG_TRIG_TELEM;
-        trig[1] = 0x01u;
-        (void)hal_i2c0_write_read(ch->i2c_addr, trig, sizeof(trig), nullptr, 0u);
+        io_buf[0] = BCM59121_REG_TRIG_TELEM;
+        io_buf[1] = 0x01u;
+        (void)hal_i2c0_write_read(ch->i2c_addr, io_buf, 2u, nullptr, 0u);
         *state = 3u;
         break;
     default:
         /* Direct SLA+R read (exact match to Stock OEM & BCM59121 B0 IRQ0_Handler 0x47C2) */
-        if (hal_i2c0_write_read(ch->i2c_addr, nullptr, 0u, rx, sizeof(rx))) {
+        if (hal_i2c0_write_read(ch->i2c_addr, nullptr, 0u, io_buf, BCM59121_PKT_TOTAL_LEN)) {
             /* Schedule non-blocking reload if BCM59121 reports BootROM:
              *   - Stock/legacy signature: (rx[0] & 0x8F) == 0x80
              *   - Live BCM59121 B0 BootROM SLA+R signature (observed on JG926A across all 3 chips):
@@ -356,26 +377,33 @@ void bcm59121_poll_step(bcm59121_chip_t *chips, uint8_t num_chips,
              *     ch1 (0x22): 00 00 00 00 00 00 08 00 00 00 00 00 80 00 00 00
              *     ch2 (0x24): 00 00 00 00 00 00 10 00 00 00 00 00 80 00 00 00
              *     (rx[6] = chip_idx << 3, rx[12] = 0x80) */
-            const bool is_bootrom_legacy = ((rx[0] & 0x8Fu) == 0x80u);
-            const bool is_bootrom_b0 = (rx[0] == 0x00u && rx[1] == 0x00u &&
-                                        rx[12] == 0x80u && ((rx[6] & 0x07u) == 0u));
+            const bool is_bootrom_legacy = ((io_buf[0] & 0x8Fu) == 0x80u);
+            const bool is_bootrom_b0 = (io_buf[0] == 0x00u && io_buf[1] == 0x00u &&
+                                        io_buf[12] == 0x80u && ((io_buf[6] & 0x07u) == 0u));
             if (is_bootrom_legacy || is_bootrom_b0) {
                 ch->fw_loaded = false;
                 ch->reload_chunk = 0u;
                 ch->reload_wait_ticks = 0u;
-            } else if (bcm59121_parse_telemetry_69(ch, &telem_all[ch->base_port], rx, sizeof(rx))) {
-                /* Manage power-grant bit 0 (OEM 0x1d58) */
+                ch->reload_err_cnt = 0u;
+            } else if (bcm59121_parse_telemetry_69(ch, &telem_all[ch->base_port], io_buf, BCM59121_PKT_TOTAL_LEN)) {
+                /* Manage power-grant bit 0 (OEM 0x1d58 / 0x1f0a / 0x452c):
+                 *   IMPORTANT: Stock BCM59121 B0 (0x54f2) signals power-request via s[1] |= 0x02
+                 *   while keeping s[3] = 1 (SEARCHING < 2) unless action_flags & 0x80 is set!
+                 *   Therefore MUST check (st == 6 || (fault_code & 0x02)) BEFORE (st < 2), and
+                 *   clear 0x81 once FET is ON (st == 2 || (fault_code & 0x0C)). */
                 for (p = 0u; p < BCM59121_PORTS_PER_CHIP; p++) {
                     uint8_t idx = (uint8_t)(ch->base_port + p);
                     uint8_t st = telem_all[idx].status;
-                    if (st < PSE_STATUS_DELIVERING) {
+                    if (st == PSE_STATUS_DELIVERING || (telem_all[idx].fault_code & 0x0Cu) != 0u) {
                         cfgs[idx].action_flags &= (uint8_t)~0x81u;
                     } else if ((st == PSE_STATUS_REQUESTING) || ((telem_all[idx].fault_code & 0x02u) != 0u)) {
                         if (shed_masks[idx] == 0u && cfgs[idx].enable != 0u && !global_disable) {
-                            cfgs[idx].action_flags |= 0x01u;
+                            cfgs[idx].action_flags = (uint8_t)((cfgs[idx].action_flags & ~0x80u) | 0x01u);
                         } else {
-                            cfgs[idx].action_flags &= (uint8_t)~0x01u;
+                            cfgs[idx].action_flags = (uint8_t)((cfgs[idx].action_flags & ~0x01u) | 0x80u);
                         }
+                    } else if (st < PSE_STATUS_DELIVERING) {
+                        cfgs[idx].action_flags &= (uint8_t)~0x81u;
                     }
                 }
             }

@@ -14,14 +14,18 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -189,11 +193,71 @@ static void print_hex(const char *label, const uint8_t *buf, size_t n)
     printf("\n");
 }
 
+static int check_proc_port_holders(int fd, const char *port)
+{
+    /* Skip PTY slave paths (/dev/pts/N, /dev/ttysN) where a test harness legitimately holds master/slave */
+    if (strncmp(port, "/dev/pts/", 9) == 0 || strncmp(port, "/dev/ttys", 9) == 0) {
+        return 0;
+    }
+    struct stat target_st;
+    if (fstat(fd, &target_st) != 0) {
+        return 0;
+    }
+    DIR *proc_dir = opendir("/proc");
+    if (!proc_dir) {
+        return 0;
+    }
+    const pid_t self_pid = getpid();
+    struct dirent *pde;
+    while ((pde = readdir(proc_dir)) != nullptr) {
+        char *endp = nullptr;
+        long pid = strtol(pde->d_name, &endp, 10);
+        if (pid <= 0 || !endp || *endp != '\0' || (pid_t)pid == self_pid) {
+            continue;
+        }
+        char fd_dir_path[128];
+        snprintf(fd_dir_path, sizeof(fd_dir_path), "/proc/%ld/fd", pid);
+        DIR *fd_dir = opendir(fd_dir_path);
+        if (!fd_dir) {
+            continue;
+        }
+        struct dirent *fde;
+        while ((fde = readdir(fd_dir)) != nullptr) {
+            if (fde->d_name[0] == '.') continue;
+            char link_path[512];
+            snprintf(link_path, sizeof(link_path), "/proc/%ld/fd/%s", pid, fde->d_name);
+            struct stat st;
+            if (stat(link_path, &st) == 0 &&
+                st.st_dev == target_st.st_dev &&
+                st.st_ino == target_st.st_ino) {
+                closedir(fd_dir);
+                closedir(proc_dir);
+                fprintf(stderr, "ERROR: %s is already open by PID %ld (stop /etc/init.d/poe first)\n",
+                        port, pid);
+                return -1;
+            }
+        }
+        closedir(fd_dir);
+    }
+    closedir(proc_dir);
+    return 0;
+}
+
 static int open_serial_19200(const char *port)
 {
     int fd = open(port, O_RDWR | O_NOCTTY);
     if (fd < 0) {
         fprintf(stderr, "ERROR: open(%s): %s\n", port, strerror(errno));
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        fprintf(stderr, "ERROR: %s is locked by another process (%s; stop /etc/init.d/poe first)\n",
+                port, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (check_proc_port_holders(fd, port) != 0) {
+        close(fd);
         return -1;
     }
     struct termios tio;

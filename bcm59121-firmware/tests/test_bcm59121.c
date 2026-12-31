@@ -18,9 +18,18 @@ static uint8_t  g_det_aborted[8];
 static uint8_t  g_fet_pg[8];
 static uint16_t g_cls_raw[8];
 static uint8_t  g_gdis = 0u;
+static uint8_t  g_cls_modes[2][16];
+static uint8_t  g_cls_mode_cnt[2];
 
 static void stub_set_fet(uint8_t p, uint8_t on, uint8_t fp) { g_fet_on[p] = on; g_fet_4p[p] = fp; }
 static void stub_set_ilim(uint8_t p, uint8_t v)             { g_ilim[p] = v; }
+static void stub_set_cls_pulse(uint8_t b, uint8_t p, uint8_t mode)
+{
+    (void)p;
+    if (b < 2u && g_cls_mode_cnt[b] < 16u) {
+        g_cls_modes[b][g_cls_mode_cnt[b]++] = mode;
+    }
+}
 static void stub_hw_reset(void)                             { g_reset_called = 1u; }
 static void stub_start_det(uint8_t p)                       { g_det_started[p]++; }
 static void stub_abort_det(uint8_t p)                       { g_det_aborted[p]++; }
@@ -34,6 +43,7 @@ static uint8_t  stub_read_det(uint8_t p)                    { return g_det[p]; }
 static const bcm_hal_ops_t k_stub_ops = {
     .set_fet             = stub_set_fet,
     .set_ilim            = stub_set_ilim,
+    .set_class_pulse     = stub_set_cls_pulse,
     .hw_reset            = stub_hw_reset,
     .start_detect        = stub_start_det,
     .abort_detect        = stub_abort_det,
@@ -60,6 +70,8 @@ static void reset_stubs(void)
     memset(g_det_aborted, 0, sizeof(g_det_aborted));
     memset(g_fet_pg, 1, sizeof(g_fet_pg));
     memset(g_cls_raw, 0, sizeof(g_cls_raw));
+    memset(g_cls_modes, 0, sizeof(g_cls_modes));
+    memset(g_cls_mode_cnt, 0, sizeof(g_cls_mode_cnt));
     g_bank = 0u;
     g_gdis = 0u;
     g_reset_called = 0u;
@@ -67,8 +79,11 @@ static void reset_stubs(void)
 
 static void tick_ms(bcm_state_t *st, uint32_t ms)
 {
-    for (uint32_t t = 0u; t < ms / 10u; ++t) {
-        bcm_systick_10ms(st);
+    for (uint32_t t = 0u; t < ms; ++t) {
+        bcm_telemetry_update(st); /* 1 kHz (1 ms) IRQ2 ADC + IEEE 802.3at class timer */
+        if ((t % 10u) == 9u) {
+            bcm_systick_10ms(st); /* 100 Hz (10 ms) SysTick */
+        }
         bcm_fsm_step(st);
     }
 }
@@ -117,23 +132,35 @@ static void test_live_26_decode_and_detect_class(void)
     assert(g_det_started[0] == 1u);
     assert(st.cb[0].fsm_state == FSM_DETECT_SAMPLE);
 
-    /* Fire async IRQ3 bit 6 (0x40) completion -> 2-event Class 4 */
+    /* Fire async IRQ3 bit 6 (0x40) completion -> 51 ms IEEE 802.3at 2-event Class 4 */
     bcm_handle_port_fault(&st, 0u, 0x40u);
     bcm_fsm_step(&st);
-    tick_ms(&st, 600u);
+    tick_ms(&st, 60u);
     assert(st.cb[0].detected_class == 4u);
-    assert((st.status[0].s[0] & 0xC0u) == 0xC0u); /* 2-event confirmed */
+    assert(st.cb[0].class1 == 4u && st.cb[0].class2 == 4u);
+    assert(st.status[0].s[0] == 0x61u); /* exact Stock 0x7724 byte parity */
     assert(st.cb[0].fsm_state == FSM_POWER_REQUEST);
+    /* Verify exact IEEE 802.3at 2-event Mark sequence: 1 (Ev1) -> 2 (Mk1) -> 1 (Ev2) -> 2 (Mk2) -> 0 (Off) */
+    assert(g_cls_mode_cnt[0] == 5u);
+    assert(g_cls_modes[0][0] == 1u && g_cls_modes[0][1] == 2u &&
+           g_cls_modes[0][2] == 1u && g_cls_modes[0][3] == 2u &&
+           g_cls_modes[0][4] == 0u);
 
-    /* Grant power via action_flags bit 0 -> Ramp-Done (IRQ3 bit 4) -> 20 ms -> 16x boxcar */
+    /* Grant power via action_flags bit 0 -> s[1] |= 0x80 (PoE+ 31.2W) -> Ramp-Done -> 16x boxcar */
     rx[0x3A] = 0x01u;
     bcm_apply_config_26(&st, rx, sizeof(rx));
-    assert(g_fet_on[0] == 1u);
+    assert(g_fet_on[0] == 1u && g_fet_4p[0] == 1u);
+    assert((st.status[0].s[1] & 0x80u) == 0x80u);
+    assert(bcm_is_high_power_mode(&st, 0u) == 1u);
+    assert(bcm_calc_port_limit_dw(&st, 0u) == 312u);
+    st.v_raw[0] = 0x0330u;
+    st.i_raw[0] = 0x0650u; /* ~20 W (> 16.2 W 802.3af, < 31.2 W 802.3at!) */
     bcm_handle_port_fault(&st, 0u, 0x10u);
     bcm_fsm_step(&st);
     assert((st.status[0].s[3] & 7u) == BCM_ST_DELIVERING);
-    tick_ms(&st, 30u);
+    tick_ms(&st, 40u);
     assert(st.avg[0].avg_mode == 1u);
+    assert(st.telem[0].power_dw > 162u && st.cb[0].fsm_state == FSM_DELIVERING);
     printf("  [PASS] 2. Async detect, 2-event Class 4, ramp-done -> Delivering (16x boxcar)\n");
 }
 
@@ -217,22 +244,25 @@ static void test_round32_edge_case_fixes(void)
     bcm_handle_port_fault(&st, 0u, 0x40u);
     bcm_fsm_step(&st);
     g_cls_raw[0] = 0x0700u; /* Event 1: Class 4 */
-    tick_ms(&st, 200u);
+    tick_ms(&st, 20u);      /* 20 ms: inside Mark 1 (15..27 ms) */
     g_cls_raw[0] = 0x0900u; /* Event 2: Class 7 overcurrent */
-    tick_ms(&st, 400u);
+    tick_ms(&st, 40u);
     assert(st.cb[0].detected_class == 7u);
     assert((st.status[0].s[3] & 7u) == BCM_ST_OTHERFAULT);
 
-    /* (c) E2d: FSM_CLASS_WAIT watchdog timeout sets s[1]|=0x70, s[0]|=0x38, ev|=0x10 */
+    /* (c) E2d: FSM_CLASS_WAIT 250 ms watchdog timeout sets s[1]|=0x70, s[0]|=0x38, ev|=0x10 */
     reset_stubs();
     bcm_chip_init(&st, 0x00u, &k_stub_ops);
     st.cfg[0].enable = 1u;
     st.cb[0].fsm_state = FSM_CLASS_WAIT;
-    st.cb[0].timer2 = 220u;
+    st.cb[0].timer2 = 25u;
     st.cb[0].timer2_mask = BCM_EV_CLASS_TO;
     st.cbank[0].pending_mask = 0x01u;
-    st.cbank[0].timer = 250u; /* stall class bank */
-    tick_ms(&st, 2210u);
+    st.cbank[0].timer = 250u; /* stall class bank (no 1 kHz IRQ2 ticks) */
+    for (int t = 0; t < 26; ++t) {
+        bcm_systick_10ms(&st);
+        bcm_fsm_step(&st);
+    }
     assert((st.status[0].s[1] & 0x70u) == 0x70u);
     assert((st.status[0].s[0] & 0x38u) == 0x38u);
     assert((st.port_events[0] & BCM_HEV_CLASS_INV) != 0u);
@@ -272,7 +302,8 @@ static void test_round32_edge_case_fixes(void)
     st.cfg[0].limit_02w = 25u; /* 5.0 W */
     st.cb[0].fsm_state = FSM_DELIVERING;
     st.status[0].s[1] |= 0x08u;
-    st.telem[0].power_dw = 100u; /* 10.0 W > 5.0 W */
+    st.v_raw[0] = 0x0330u;
+    st.i_raw[0] = 0x0900u; /* ~30 W > 5.0 W */
     g_fet_on[0] = 1u;
     st.cb[0].timer2 = 2u;
     st.cb[0].timer2_mask = BCM_EV_DELIV_TICK;
@@ -459,6 +490,59 @@ static void test_rc_sampler_and_fet_pg_dropout(void)
     printf("  [PASS] 10. 0x71ea RC sampler (Open/Valid/HighCap) & FET PG dropout\n");
 }
 
+static void test_audit_mark_voltage_and_trunc_cfg(void)
+{
+    /* (a) 1-event Class 2 emits exact [1, 0] pulse sequence (no Mark) */
+    reset_stubs();
+    bcm_state_t st;
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    uint8_t rx[BCM_CFG_LEN] = { 0 };
+    rx[0] = BCM_CFG_CMD;
+    rx[0x12] = 0x59u; rx[0x13] = 0x9Bu; rx[0x14] = 0x4Du;
+    g_det[0] = BCM_DET_VALID_PD;
+    g_cls_raw[0] = 0x0350u; /* Class 2 */
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    bcm_handle_port_fault(&st, 0u, 0x40u);
+    bcm_fsm_step(&st);
+    tick_ms(&st, 25u);
+    assert(st.cb[0].detected_class == 2u);
+    assert(g_cls_mode_cnt[0] == 2u && g_cls_modes[0][0] == 1u && g_cls_modes[0][1] == 0u);
+
+    /* (b) 0xFFFF hardware overcurrent raw returns Class 7 fault */
+    reset_stubs();
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    g_det[0] = BCM_DET_VALID_PD;
+    g_cls_raw[0] = 0xFFFFu;
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    bcm_handle_port_fault(&st, 0u, 0x40u);
+    bcm_fsm_step(&st);
+    tick_ms(&st, 25u);
+    assert(st.cb[0].detected_class == 7u);
+    assert((st.status[0].s[3] & 7u) == BCM_ST_OTHERFAULT);
+
+    /* (c) Truncated 0x26 frame (< 71 B) is safely rejected without triggering 0xB3 reset */
+    reset_stubs();
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    rx[0x42] = BCM_RESET_MAGIC;
+    bcm_apply_config_26(&st, rx, BCM_CFG_LEN - 1u);
+    assert(g_reset_called == 0u);
+
+    /* (d) inrush_trim_cnt arms on FET turn-on and clears on RAMP_DONE / FET turn-off */
+    reset_stubs();
+    bcm_chip_init(&st, 0x00u, &k_stub_ops);
+    rx[0x42] = 0u;
+    rx[0x12] = 0x1Du; /* auto_powerup */
+    g_det[0] = BCM_DET_VALID_PD;
+    bcm_apply_config_26(&st, rx, sizeof(rx));
+    bcm_handle_port_fault(&st, 0u, 0x40u);
+    bcm_fsm_step(&st);
+    assert(st.cb[0].inrush_trim_cnt == 1u);
+    bcm_handle_port_fault(&st, 0u, 0x10u);
+    bcm_fsm_step(&st);
+    assert(st.cb[0].inrush_trim_cnt == 0u);
+    printf("  [PASS] 12. Audit fixes: IEEE 802.3at Mark [1,2,1,2,0]/[1,0], 0xFFFF OVC, trunc 0x26, droop cnt\n");
+}
+
 int main(void)
 {
     printf("=================================================================\n");
@@ -475,6 +559,7 @@ int main(void)
     test_async_hw_detect_and_timeout_abort();
     test_rc_sampler_and_fet_pg_dropout();
     test_round32_edge_case_fixes();
-    printf("ALL 11/11 BCM59121 B0 HOST UNIT TESTS PASSED\n");
+    test_audit_mark_voltage_and_trunc_cfg();
+    printf("ALL 12/12 BCM59121 B0 HOST UNIT TESTS PASSED\n");
     return 0;
 }
